@@ -131,7 +131,8 @@ REASON_CID_UNREFERENCED: Final[str] = "attach.cid_unreferenced"
 REASON_EXTRACTOR_ERROR: Final[str] = "extractor_error"
 
 #: The D6 failed reason for a payload whose transfer decode fell back to the raw text
-#: (``decode_chain.fallback_fired``): those bytes are not the file, so none are returned.
+#: (the CTE half of ``decode_chain.fallback_fired``, ``used_cte is None``): those bytes are not the
+#: file, so none are returned. A charset-ladder fallback is not this: it never alters a byte.
 REASON_DECODE_FAILED: Final[str] = "decode_failed"
 
 #: The registered ``msg`` gap id for an attachment method the container reads no bytes for
@@ -221,11 +222,13 @@ class AttachmentRefusal:
     running total would exceed ``max_bytes``), ``part_count_cap`` (``max_count`` payloads
     were already yielded), ``attach.cid_unreferenced`` (the decorative rule skipped it;
     ``detail`` is that rule's id), ``msg.attachment_method_unsupported`` (a ``.msg``
-    attachment that is not stored by value -- by reference, an embedded message or OLE --
-    so the container holds no bytes for it; ``detail`` is ``"<index>:<method>"``),
+    attachment that is not stored by value -- by reference, an embedded message or OLE, or
+    with no method property at all -- so the container holds no bytes for it; ``detail`` is
+    ``"<index>:<method>"``, ``"<index>:none"`` for the last),
     ``decode_failed`` (the transfer decode fell back to the raw text, so the bytes are not
-    the file), ``extractor_error`` (a stage raised, or a ``.msg`` attachment's stream could
-    not be read; ``detail`` names the fault) or the entry point's own reason when the
+    the file; a charset-ladder fallback on a text part does not count), ``extractor_error``
+    (a stage raised, or a ``.msg`` attachment's stream could not be read; ``detail`` names
+    the fault) or the entry point's own reason when the
     message itself could not be read (then ``occurrence_ref`` is ``""`` -- nothing was
     enumerated).
     ``detail`` is prose for a human, never a value a caller should parse.
@@ -506,7 +509,10 @@ def iter_attachment_payloads(
                 detail=f"the .msg attachment stream could not be read: {fact.fault}",
             )
             continue
-        if item.part.decode_chain.fallback_fired:
+        if item.part.decode_chain.fallback_fired and item.part.decode_chain.used_cte is None:
+            # ``fallback_fired`` is also set by the charset ladder (a text part whose declared or
+            # guessed charset did not decode); that changes no byte of the payload, so only the
+            # transfer decode's fallback (``used_cte`` is ``None``) makes the bytes not the file.
             yield AttachmentRefusal(
                 occurrence_ref=reference,
                 reason_id=REASON_DECODE_FAILED,
@@ -514,6 +520,15 @@ def iter_attachment_payloads(
                     "the transfer decode fell back to the raw text: "
                     f"declared_cte={item.part.decode_chain.declared_cte}"
                 ),
+            )
+            continue
+        if fact is not None and fact.method is None:
+            # No ``0x3705`` property: the container reads no stream for the leaf, so the stage's
+            # zero-byte leaf is not the file (a faulted row was refused above, with its fault).
+            yield AttachmentRefusal(
+                occurrence_ref=reference,
+                reason_id=REASON_ATTACHMENT_METHOD_UNSUPPORTED,
+                detail=f"{fact.index}:none",
             )
             continue
         size = item.size_bytes

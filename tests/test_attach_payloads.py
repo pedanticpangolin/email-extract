@@ -43,7 +43,8 @@ from emailextract.msgcontainer import MsgContainer  # noqa: E402
 from emailextract.model import TriState, record_to_bytes  # noqa: E402
 from emailextract.parse import Limits  # noqa: E402
 
-from test_msg_attachments import _attachment, _message, _patch_stream_size  # noqa: E402
+from test_msg_attachments import _attachment, _message, _patch_stream_size, stream, storage  # noqa: E402
+from support import mapi_table  # noqa: E402
 from emailextract import cfb  # noqa: E402
 
 FIXTURES = ROOT / "fixtures"
@@ -454,3 +455,87 @@ def test_a_payload_whose_transfer_decode_fell_back_is_refused_decode_failed(
     assert refusal.detail is not None and f"declared_cte={cte}" in refusal.detail
     # The refusal spent neither budget: the good attachment still fits max_count=1 and the byte ceiling.
     assert payload.data == b"%PDF-1.4\n"
+
+
+# ------------------------------- review of PR 5: refuse only what is not the file, and no more
+
+
+def _eml_typed(content_type: str, cte: str | None, body: bytes) -> bytes:
+    """A synthetic multipart/mixed message with one attachment of the given type and CTE."""
+    head = (
+        b"From: a@example.test\r\nTo: b@example.test\r\nSubject: synthetic\r\n"
+        b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XB\r\n\r\n"
+        b"--XB\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+        b"--XB\r\nContent-Type: " + content_type.encode() + b"\r\n"
+        b'Content-Disposition: attachment; filename="f.dat"\r\n'
+    )
+    if cte is not None:
+        head += b"Content-Transfer-Encoding: " + cte.encode() + b"\r\n"
+    return head + b"\r\n" + body + b"\r\n--XB--\r\n"
+
+
+@pytest.mark.parametrize(
+    ("content_type", "cte", "body"),
+    [
+        ("text/csv; charset=utf-8", "8bit", b"caf\xe9;1"),  # declared utf-8, cp1252 bytes
+        ("text/csv", None, b"a;b\r\n\x8d\x9d;1"),  # no charset, bytes cp1252 leaves undefined
+        ("text/plain; charset=x-unknown", "8bit", b"hello"),  # a charset name no codec knows
+        ("text/plain", None, b"x\x81y"),
+        ("text/plain; charset=utf-8", "quoted-printable", b"caf=E9"),  # QP decode, then a bad charset
+    ],
+)
+def test_a_text_attachment_with_a_wrong_charset_is_returned_with_its_exact_bytes(
+    content_type: str, cte: str | None, body: bytes
+) -> None:
+    """Only the transfer decode can make the payload not-the-file; the charset ladder never edits bytes."""
+    data = _eml_typed(content_type, cte, body)
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    # The premise: the walker's chain does record a fallback here, and it is the charset's.
+    assert [o.decode_chain.fallback_fired for o in document.attachments] == [True]
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    expected = b"caf\xe9" if cte == "quoted-printable" else body
+    assert results[0].data == expected
+    assert sha256_hex(results[0].data) == document.attachments[0].sha256
+
+
+def test_a_text_msg_attachment_with_undecodable_charset_bytes_is_returned() -> None:
+    raw = b"x\x81\x8d\x9dy"
+    results = _results(_message(_attachment(0, method=1, long="a.txt", mime="text/plain", data=raw)))
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == raw
+
+
+def test_a_msg_attachment_with_no_attach_method_is_refused_not_returned_empty() -> None:
+    """No 0x3705 property: the container reads no stream, so the stage's zero-byte leaf is not the file."""
+    entries = []
+    kids = []
+    name = "a.pdf".encode("utf-16-le")
+    entries.append(mapi_table.variable_entry(0x3707, 0x001F, len(name)))
+    kids.append(stream(mapi_table.substg_name(0x3707, 0x001F), name))
+    payload = b"%PDF-1.4 realbytes"
+    entries.append(mapi_table.variable_entry(0x3701, 0x0102, len(payload)))
+    kids.append(stream("__substg1.0_37010102", payload))
+    attachment = storage(
+        "__attach_version1.0_#00000000",
+        stream("__properties_version1.0", mapi_table.sub_table(entries)),
+        *kids,
+    )
+    results = _results(_message(attachment))
+    assert _payloads(results) == []
+    assert [(r.reason_id, r.detail) for r in _refusals(results)] == [
+        (_METHOD_UNSUPPORTED, "0:none")
+    ]
+
+
+def test_missing_padding_base64_and_quoted_printable_damage_are_unchanged() -> None:
+    """Deliberately left as the PR has them: missing padding is refused, quoted-printable is never checked.
+
+    ``x-base64`` is refused ``decode_failed`` too (an unknown transfer encoding); decoding it as base64
+    moves the walker's decode chain, so it waits for an owner-approved golden and label-ledger change.
+    """
+    padded = _results(_eml_typed("application/pdf", "base64", _GOOD_B64[:-1]))
+    assert [r.reason_id for r in _refusals(padded)] == ["decode_failed"]
+    qp = _results(_eml_typed("application/pdf", "quoted-printable", b"=ZZ=4"))
+    assert [type(item) for item in qp] == [AttachmentPayload]
+    assert qp[0].data == b"=ZZ=4"

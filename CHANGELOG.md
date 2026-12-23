@@ -17,7 +17,15 @@ All notable changes to `email-extract`. The format follows
   * a payload whose transfer decode fell back to the raw text (damaged base64, an unknown
     `Content-Transfer-Encoding`) is refused `decode_failed` instead of returned;
   * a `.msg` attachment whose stream could not be read is refused `extractor_error`, the fault in `detail`,
-    instead of returned as a zero-byte payload.
+    instead of returned as a zero-byte payload;
+  * a `.msg` attachment with no attach-method property (`0x3705`) is refused
+    `msg.attachment_method_unsupported`, detail `"<index>:none"`, instead of returned as a zero-byte payload.
+
+  Only the **transfer** decode makes a payload "not the file": a text attachment whose charset did not decode
+  (declared `utf-8` over cp1252 bytes, an unknown charset name, bytes cp1252 leaves undefined) is returned
+  with its exact bytes, as before. Not changed, on purpose: base64 with missing padding is still refused
+  `decode_failed`, quoted-printable damage is still not detected, and `x-base64` is still an unknown
+  transfer encoding (refused `decode_failed`).
 
   The manifest is unchanged. The behavior ledger gains `attachment_payloads` `2|corpus:N` lines equal to the
   `1|corpus:N` ones (that component fingerprints the `.eml` corpus, which none of these reach).
