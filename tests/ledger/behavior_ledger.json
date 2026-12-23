@@ -52,7 +52,8 @@
     "2|corpus:8": "f04d2bd3fa9bc2c2db1116eb9bb179649b565655ad3eb0c86eba58aeccd3c007"
   },
   "msg_projection": {
-    "1|corpus:1": "3f5749a2b933d1651038217cf8d514a9f6c0c7fb6ac22f9e62f9c79919c1f67f"
+    "1|corpus:1": "3f5749a2b933d1651038217cf8d514a9f6c0c7fb6ac22f9e62f9c79919c1f67f",
+    "2|corpus:1": "3f5749a2b933d1651038217cf8d514a9f6c0c7fb6ac22f9e62f9c79919c1f67f"
   },
   "msg_reader": {
     "1|corpus:1": "056843efc6cd527dc986811fecfe8770071e9294a25da1392f30586e290cda81"

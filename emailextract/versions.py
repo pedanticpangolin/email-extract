@@ -269,7 +269,7 @@ Like the CFB primitives' own constant it is **not** a projection stamp: it enter
 ``RunRecord`` and no document key.
 """
 
-MSG_PROJECTION_VERSION: Final[str] = "1"
+MSG_PROJECTION_VERSION: Final[str] = "2"
 """Version of the virtual framing (``emailextract/msgcontainer.py``, Turn 1b.5).
 
 Moves when the projected virtual RFC 822 bytes, the span table, the headers' UTF-8
@@ -279,6 +279,12 @@ C2), which is why :class:`emailextract.container.PersistedSpanRow` names it. It 
 behavior-ledger component (Turn 1b.10b), keyed over the committed ``.msg`` corpus.
 
 It is **not** a projection stamp either: it enters no ``RunRecord`` and no document key.
+
+**"2"** moves it because two synthetic attachment headers changed for unchanged CFB bytes: a
+mime tag that is ``multipart/*`` or has no media token is written ``application/octet-stream``
+(the leaf stays a leaf), and control characters other than tab are removed from the mime tag
+and the Content-ID. The committed ``.msg`` corpus reaches neither, so its "2" ledger lines equal
+its "1" lines.
 """
 
 BODY_TEXT_VERSION: Final[str] = "1"
@@ -324,7 +330,8 @@ payload whose transfer decode fell back to the raw text is refused ``decode_fail
 of returned; and a ``.msg`` attachment whose stream could not be read is refused
 ``extractor_error`` (the fault in ``detail``) instead of returned as a zero-byte file (the
 attach stage sizes its unread leaf 0, so the accessor's ``size_cap`` branch for it was never
-reached). No record shape and no walker byte moved, and no new reason id exists. The ledger's
+reached). Within "2", an empty or misspelt identity ``Content-Transfer-Encoding`` (``7-bit``,
+``8-bit``, ``7bit;``) is returned, as under "1". No record shape and no walker byte moved, and no new reason id exists. The ledger's
 ``attachment_payloads`` fingerprint is over the ``.eml`` corpus, which none of the three
 reaches, so its "2" lines equal its "1" lines.
 """

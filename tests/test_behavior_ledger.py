@@ -400,8 +400,10 @@ def test_the_msg_components_are_keyed_by_their_own_constants() -> None:
         key = behavior_ledger.entry_key(component, strings[component], latest)
         assert key == f"{getattr(versions, constant)}|corpus:{latest}", key
         assert key in ledger[component], (component, key)
-        # The .eml corpus versions carry no line for it: its space is the .msg list alone.
-        assert set(ledger[component]) == {key}, ledger[component]
+        # The .eml corpus versions carry no line for it: its space is the .msg list alone. The
+        # ledger is append-only, so a bumped component keeps one line per version up to the code's.
+        history = {f"{n}|corpus:{latest}" for n in range(1, int(getattr(versions, constant)) + 1)}
+        assert set(ledger[component]) == history, ledger[component]
     assert behavior_ledger.check() == []
 
 
@@ -419,10 +421,10 @@ def test_the_msg_corpus_is_a_second_list_and_moves_no_eml_line() -> None:
         behavior_ledger.load_corpora()
     )
     latest = behavior_ledger.latest_corpus(behavior_ledger.load_message_corpora())
-    assert all(
-        set(ledger[component]) == {f"1|corpus:{latest}"}
-        for component in behavior_ledger.MSG_COMPONENTS
-    )
+    strings = behavior_ledger.version_strings()
+    for component in behavior_ledger.MSG_COMPONENTS:
+        history = {f"{n}|corpus:{latest}" for n in range(1, int(strings[component]) + 1)}
+        assert set(ledger[component]) == history, ledger[component]
 
 
 def test_the_hostile_msg_stems_match_the_fixture_builder() -> None:

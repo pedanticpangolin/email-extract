@@ -1809,10 +1809,13 @@ stop: after the two accessors, the typed labels, the two ledger components, the 
 ```declaration turn=BODY1-attachment-bytes
 module: emailextract/bodytext.py
 module: emailextract/walk.py
+module: emailextract/msgcontainer.py
 module: emailextract/versions.py
 module: tests/ledger/behavior_ledger.json
 module: tests/test_attach_payloads.py
 module: tests/test_body_text.py
+module: tests/test_behavior_ledger.py
+module: tests/test_phase1b_report.py
 module: tests/test_turn_declarations.py
 module: docs/design/phase1-turn-declarations.md
 module: CHANGELOG.md
@@ -1825,5 +1828,9 @@ test: tests/test_attach_payloads.py::test_a_text_attachment_with_a_wrong_charset
 test: tests/test_attach_payloads.py::test_a_text_msg_attachment_with_undecodable_charset_bytes_is_returned
 test: tests/test_attach_payloads.py::test_a_msg_attachment_with_no_attach_method_is_refused_not_returned_empty
 test: tests/test_attach_payloads.py::test_missing_padding_base64_and_quoted_printable_damage_are_unchanged
-stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused); no new reason id, no record shape, no label or sidecar edited; nothing is committed or released
+test: tests/test_attach_payloads.py::test_a_by_value_msg_attachment_tagged_multipart_is_one_leaf
+test: tests/test_attach_payloads.py::test_control_characters_in_a_msg_mime_tag_or_content_id_inject_nothing
+test: tests/test_attach_payloads.py::test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged
+test: tests/test_attach_payloads.py::test_other_unknown_encodings_are_still_refused
+stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released
 ```

@@ -42,6 +42,7 @@ from emailextract.ids import sha256_hex  # noqa: E402
 from emailextract.msgcontainer import MsgContainer  # noqa: E402
 from emailextract.model import TriState, record_to_bytes  # noqa: E402
 from emailextract.parse import Limits  # noqa: E402
+from emailextract.walk import walk  # noqa: E402
 
 from test_msg_attachments import _attachment, _message, _patch_stream_size, stream, storage  # noqa: E402
 from support import mapi_table  # noqa: E402
@@ -539,3 +540,88 @@ def test_missing_padding_base64_and_quoted_printable_damage_are_unchanged() -> N
     qp = _results(_eml_typed("application/pdf", "quoted-printable", b"=ZZ=4"))
     assert [type(item) for item in qp] == [AttachmentPayload]
     assert qp[0].data == b"=ZZ=4"
+
+
+# ------------------------------- second review of PR 5: multipart tags, header injection, identity CTE
+
+
+def _msg_one(**kwargs: object) -> bytes:
+    fields: dict[str, object] = {"method": 1, "long": "a.pdf", "mime": "application/pdf", "data": b"%PDF-1.4 x"}
+    fields.update(kwargs)
+    return _message(_attachment(0, **fields))  # type: ignore[arg-type]
+
+
+_SIGNED = b"Content-Type: multipart/signed; boundary=S\r\n\r\n--S\r\n\r\nsigned\r\n--S--\r\n"
+
+
+@pytest.mark.parametrize(
+    "mime",
+    [
+        "multipart/signed",
+        "multipart/related",
+        'multipart/signed; boundary="S"',
+        "  MultiPart/Mixed; boundary=S",
+        "multi\r\npart/signed; boundary=S",  # a multipart only once the CR/LF are stripped
+        ";boundary=S",  # no media token at all
+        " ",
+    ],
+)
+def test_a_by_value_msg_attachment_tagged_multipart_is_one_leaf(mime: str) -> None:
+    data = _msg_one(long="smime.p7m", mime=mime, data=_SIGNED, flags=4)
+    document = assemble(MsgContainer(data), limits=LIMITS)
+    assert [o.sha256 for o in document.attachments] == [sha256_hex(_SIGNED)]
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == _SIGNED
+    assert results[0].media_type == "application/octet-stream"
+
+
+@pytest.mark.parametrize("field", ["mime", "cid"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "application/pdf\r\n",
+        "application/pdf\n\n",
+        "application/pdf\r\r",
+        "x\r\n\r\ny",
+        "text/plain\r\nContent-Transfer-Encoding: base64",
+        "a\x00b\x0bc\x0cd\x7fe",
+    ],
+)
+def test_control_characters_in_a_msg_mime_tag_or_content_id_inject_nothing(
+    field: str, value: str
+) -> None:
+    raw = b"SGVsbG8="
+    data = _msg_one(data=raw, **{field: value})
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == raw
+    assert results[0].filename == "a.pdf"
+    container = MsgContainer(data)
+    part = walk(container).parts[-1]
+    expected = ["content-type", "content-disposition", "content-transfer-encoding"]
+    if field == "cid":
+        expected.insert(2, "content-id")
+    assert [item.name.lower() for item in part.header_fields] == expected
+
+
+@pytest.mark.parametrize(
+    "cte", ["7-bit", "8-bit", "7BIT;", "7bit;", "8bit;", "binary;", "7-Bit ;", "", "   "]
+)
+def test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged(cte: str) -> None:
+    body = b"%PDF-1.4 caf\xe9 =41"
+    data = _eml_typed("application/pdf", cte, body)
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    # The walker's recorded chain is untouched: it still says it did not know the encoding.
+    chain = document.attachments[0].decode_chain
+    assert (chain.used_cte, chain.fallback_fired) == (None, True)
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == body
+    assert sha256_hex(results[0].data) == document.attachments[0].sha256
+
+
+@pytest.mark.parametrize("cte", ["base64;", "7bit; x=1", "7 bit", "9bit", "none", "x-uuencode"])
+def test_other_unknown_encodings_are_still_refused(cte: str) -> None:
+    results = _results(_eml_typed("application/pdf", cte, b"JVBERg=="))
+    assert [r.reason_id for r in _refusals(results)] == ["decode_failed"]

@@ -98,7 +98,7 @@ def test_the_phase1b_report_names_the_version_bumps_and_the_licences() -> None:
     assert versions.OUTPUT_SCHEMA_VERSION == "6"
     assert versions.CFB_VERSION == "1"
     assert versions.MSG_READER_VERSION == "1"
-    assert versions.MSG_PROJECTION_VERSION == "1"
+    assert versions.MSG_PROJECTION_VERSION == "2", "the report names 0.2.0's \"1\"; see CHANGELOG"
     assert versions.EMAIL_PARSER_VERSION == "2", "Phase 1b moves no .eml behaviour"
     # The release is 0.2.0; its TestPyPI dry run (docs/releasing.md) is 0.2.0rcN of the same release.
     assert re.fullmatch(r"0\.2\.0(rc\d+)?", emailextract.__version__), emailextract.__version__

@@ -135,6 +135,13 @@ REASON_EXTRACTOR_ERROR: Final[str] = "extractor_error"
 #: file, so none are returned. A charset-ladder fallback is not this: it never alters a byte.
 REASON_DECODE_FAILED: Final[str] = "decode_failed"
 
+#: Declared transfer encodings the walker does not know (so it records a fallback) but which
+#: change no byte: an empty value and the misspellings of the identity encodings, compared
+#: after a trailing ``;`` is dropped. The walker's recorded decode chain is not touched.
+_IDENTITY_CTE_SPELLINGS: Final[frozenset[str]] = frozenset(
+    ("", "7bit", "8bit", "binary", "7-bit", "8-bit")
+)
+
 #: The registered ``msg`` gap id for an attachment method the container reads no bytes for
 #: (``msgcontainer.GAP_ATTACHMENT_METHOD_UNSUPPORTED``), re-stated as the refusal reason for
 #: every ``.msg`` attachment whose method is not "by value": by-reference (2, 3, 4), an
@@ -368,6 +375,19 @@ def body_text(
     )
 
 
+def _transfer_decode_lost(chain: object) -> bool:
+    """Whether the walker's fallback means these bytes are not the file.
+
+    ``fallback_fired`` is also set by the charset ladder, which changes no byte; only a
+    transfer decode that fell back (``used_cte is None``) counts, and not when the declared
+    value is only a misspelt identity encoding.
+    """
+    if not chain.fallback_fired or chain.used_cte is not None:
+        return False
+    declared = (chain.declared_cte or "").rstrip("; \t")
+    return declared not in _IDENTITY_CTE_SPELLINGS
+
+
 def _msg_attachment_facts(container: object, stage: attach_stage.Attachments) -> dict[str, AttachmentFact]:
     """``{part path: AttachmentFact}`` for a ``.msg`` container, ``{}`` for every other one.
 
@@ -425,13 +445,25 @@ def iter_attachment_payloads(
     nesting are the caller's concern. No byte of any payload is stored, logged or cached by
     this library.
 
-    **A payload is the file or it is a refusal.** A ``.msg`` attachment the container holds
+    **What is refused rather than returned.** A ``.msg`` attachment the container holds
     no bytes for (by reference, an embedded message, OLE) is refused
     ``msg.attachment_method_unsupported`` rather than returned as a zero-byte file; one
     whose stream could not be read is refused ``extractor_error`` with the fault as detail;
     and one whose transfer decode fell back to the raw text (damaged base64, an unknown
-    ``Content-Transfer-Encoding``) is refused ``decode_failed``. The manifest still records
-    each of these occurrences as it always has.
+    ``Content-Transfer-Encoding``) is refused ``decode_failed``. An empty value or ``7-bit``,
+    ``8-bit`` and their ``;``-suffixed forms are read as identity, not refused. The manifest
+    still records each of these occurrences as it always has.
+
+    **A payload is not proof the file is whole.** None of these is detected, and each can
+    return empty, partial or damaged bytes as a payload:
+
+    * a ``.msg`` attachment whose stream is shorter than the length its property table states;
+    * an ``.eml`` part with no empty line after its headers (the body is read as headers);
+    * a truncated multipart (no closing delimiter), whose last part is cut off;
+    * damaged quoted-printable, or base64 cut on a four-character boundary.
+
+    A text part with no ``Content-Disposition: attachment`` is a body view, not an
+    occurrence, so it yields no result at all even when it has a filename.
     """
     if isinstance(max_count, bool) or not isinstance(max_count, int) or max_count < 0:
         raise ValueError(f"max_count must be an int >= 0, got {max_count!r}")
@@ -509,10 +541,7 @@ def iter_attachment_payloads(
                 detail=f"the .msg attachment stream could not be read: {fact.fault}",
             )
             continue
-        if item.part.decode_chain.fallback_fired and item.part.decode_chain.used_cte is None:
-            # ``fallback_fired`` is also set by the charset ladder (a text part whose declared or
-            # guessed charset did not decode); that changes no byte of the payload, so only the
-            # transfer decode's fallback (``used_cte`` is ``None``) makes the bytes not the file.
+        if _transfer_decode_lost(item.part.decode_chain):
             yield AttachmentRefusal(
                 occurrence_ref=reference,
                 reason_id=REASON_DECODE_FAILED,
