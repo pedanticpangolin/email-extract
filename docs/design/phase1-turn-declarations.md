@@ -1806,3 +1806,20 @@ test: tests/test_attach_payloads.py::test_the_defaults_are_documented_numbers
 test: tests/test_attach_payloads.py::test_no_attachment_byte_reaches_a_record
 stop: after the two accessors, the typed labels, the two ledger components, the mutation table and the note; nothing is committed and nothing is released
 ```
+
+```declaration turn=BODY1-attachment-bytes
+module: emailextract/bodytext.py
+module: emailextract/versions.py
+module: tests/ledger/behavior_ledger.json
+module: tests/test_attach_payloads.py
+module: tests/test_body_text.py
+module: tests/test_turn_declarations.py
+module: docs/design/phase1-turn-declarations.md
+module: CHANGELOG.md
+test: tests/test_attach_payloads.py::test_a_msg_attachment_stored_other_than_by_value_is_refused_not_returned_empty
+test: tests/test_attach_payloads.py::test_a_by_value_msg_attachment_is_still_returned
+test: tests/test_attach_payloads.py::test_a_refused_method_does_not_spend_the_count_or_byte_budget
+test: tests/test_attach_payloads.py::test_an_unreadable_msg_stream_is_extractor_error_with_the_fault_not_size_cap
+test: tests/test_attach_payloads.py::test_a_payload_whose_transfer_decode_fell_back_is_refused_decode_failed
+stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released
+```

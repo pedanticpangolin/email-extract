@@ -4,6 +4,24 @@ All notable changes to `email-extract`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+* **`iter_attachment_payloads` refuses what it cannot return as the file** (`ATTACHMENT_ACCESSOR_VERSION`
+  `1` -> `2`; the accessor's answer changes for unchanged message bytes). No new reason id and no record
+  shape moved:
+  * a `.msg` attachment that is not stored by value (by reference 2/3/4, an embedded message 5, OLE 6) is
+    refused `msg.attachment_method_unsupported` (detail `"<index>:<method>"`) instead of returned as a
+    zero-byte payload;
+  * a payload whose transfer decode fell back to the raw text (damaged base64, an unknown
+    `Content-Transfer-Encoding`) is refused `decode_failed` instead of returned;
+  * a `.msg` attachment whose stream could not be read is refused `extractor_error`, the fault in `detail`,
+    instead of returned as a zero-byte payload.
+
+  The manifest is unchanged. The behavior ledger gains `attachment_payloads` `2|corpus:N` lines equal to the
+  `1|corpus:N` ones (that component fingerprints the `.eml` corpus, which none of these reach).
+
 ## 0.2.0 (2026-10-16)
 
 The **Phase 1b `.msg` reader**: an Outlook/OLE-CFB message is read into the same `EmailDocument`

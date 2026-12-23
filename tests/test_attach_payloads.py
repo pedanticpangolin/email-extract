@@ -43,6 +43,9 @@ from emailextract.msgcontainer import MsgContainer  # noqa: E402
 from emailextract.model import TriState, record_to_bytes  # noqa: E402
 from emailextract.parse import Limits  # noqa: E402
 
+from test_msg_attachments import _attachment, _message, _patch_stream_size  # noqa: E402
+from emailextract import cfb  # noqa: E402
+
 FIXTURES = ROOT / "fixtures"
 LIMITS = Limits.untrusted()
 LABELLED = sorted(labels.ATTACHMENT_LABELS)
@@ -326,3 +329,128 @@ def _many_attachment_message(*, count: int, size: int) -> bytes:
         )
     chunks.append(b"--" + boundary.encode("ascii") + b"--")
     return head + b"".join(chunks)
+
+
+# ---------------------------------------------- attachment-bytes "do first": refuse, never fake
+
+
+_METHOD_UNSUPPORTED = "msg.attachment_method_unsupported"
+
+
+def _msg_results(name: str):
+    return _results(FIXTURES / "msg" / f"{name}.msg")
+
+
+@pytest.mark.parametrize(
+    ("name", "details"),
+    [
+        ("msg_embedded_message", ["0:5"]),
+        ("msg_embedded_depth_two", ["0:5"]),
+        ("msg_attachment_by_reference", ["0:2", "1:3", "2:4"]),
+        ("msg_attachment_ole", ["0:6"]),
+    ],
+)
+def test_a_msg_attachment_stored_other_than_by_value_is_refused_not_returned_empty(
+    name: str, details: list[str]
+) -> None:
+    """Methods 2/3/4 (reference), 5 (embedded message) and 6 (OLE) hold no bytes: a refusal."""
+    results = _msg_results(name)
+    assert _payloads(results) == []
+    refusals = _refusals(results)
+    assert [item.reason_id for item in refusals] == [_METHOD_UNSUPPORTED] * len(details)
+    assert [item.detail for item in refusals] == details
+    # One result per occurrence, joined to the manifest by occurrence_ref.
+    document = assemble(_container(FIXTURES / "msg" / f"{name}.msg"), limits=LIMITS)
+    assert [item.occurrence_ref for item in refusals] == [
+        o.occurrence_path for o in document.attachments
+    ]
+
+
+def test_a_by_value_msg_attachment_is_still_returned() -> None:
+    """The refusal is by method: a by-value attachment, even a zero-length one, is a payload."""
+    data = _message(
+        _attachment(1, method=1, long="a.bin", data=b"abc"),
+        _attachment(2, method=1, long="empty.bin", data=b""),
+        _attachment(3, method=5, long="inner.msg"),
+    )
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload, AttachmentPayload, AttachmentRefusal]
+    assert [item.data for item in _payloads(results)] == [b"abc", b""]
+    assert _refusals(results)[0].reason_id == _METHOD_UNSUPPORTED
+
+
+def test_a_refused_method_does_not_spend_the_count_or_byte_budget() -> None:
+    data = _message(
+        _attachment(1, method=5, long="inner.msg"),
+        _attachment(2, method=1, long="a.bin", data=b"abc"),
+    )
+    results = _results(data, max_count=1, max_bytes=3)
+    assert [type(item) for item in results] == [AttachmentRefusal, AttachmentPayload]
+
+
+def test_an_unreadable_msg_stream_is_extractor_error_with_the_fault_not_size_cap() -> None:
+    """A by-value stream that is absent or whose chain ends early names the fault."""
+    absent = _results(_message(_attachment(1, method=1, long="a.bin", declared_data=64)))
+    assert _payloads(absent) == []
+    assert [(r.reason_id, r.detail) for r in _refusals(absent)] == [
+        ("extractor_error", "the .msg attachment stream could not be read: stream_absent")
+    ]
+
+    intact = _message(_attachment(1, method=1, long="a.bin", data=b"x" * 5000))
+    opened = cfb.open_cfb(intact)
+    assert isinstance(opened, cfb.CfbFile)
+    path = next(e.path for e in opened.entries if e.path.endswith("__substg1.0_37010102"))
+    short = _results(_patch_stream_size(intact, path, 10_000_000))
+    assert _payloads(short) == []
+    assert [(r.reason_id, r.detail) for r in _refusals(short)] == [
+        ("extractor_error", "the .msg attachment stream could not be read: stream_short_chain")
+    ]
+    assert all(r.reason_id != "size_cap" for r in _refusals(absent + short))
+
+
+def _eml(*parts: tuple[str, bytes]) -> bytes:
+    """A synthetic multipart/mixed message: a text body then one attachment per ``(cte, body)``."""
+    out = [
+        b"From: a@example.test\r\nTo: b@example.test\r\nSubject: synthetic\r\n",
+        b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XB\r\n\r\n",
+        b"--XB\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+    ]
+    for index, (cte, body) in enumerate(parts, start=1):
+        out.append(
+            b"--XB\r\nContent-Type: application/pdf\r\n"
+            + f"Content-Disposition: attachment; filename=f{index}.pdf\r\n".encode()
+            + f"Content-Transfer-Encoding: {cte}\r\n\r\n".encode()
+            + body
+            + b"\r\n"
+        )
+    out.append(b"--XB--\r\n")
+    return b"".join(out)
+
+
+_GOOD_B64 = b"JVBERi0xLjQK"  # "%PDF-1.4\n"
+
+
+@pytest.mark.parametrize(
+    ("cte", "body"),
+    [
+        ("base64", _GOOD_B64 + b"A"),  # a bad length
+        ("base64", b"JVBERi0x*jQK"),  # a non-alphabet character
+        ("base64", _GOOD_B64[:-2]),  # a truncated final quantum
+        ("x-uuencode", b"begin 644 f.pdf\r\n#0V%T\r\nend"),  # an unknown transfer encoding
+    ],
+)
+def test_a_payload_whose_transfer_decode_fell_back_is_refused_decode_failed(
+    cte: str, body: bytes
+) -> None:
+    data = _eml((cte, body), ("base64", _GOOD_B64))
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    # The premise: the manifest's own decode chain records the fallback for the first part only.
+    assert [o.decode_chain.fallback_fired for o in document.attachments] == [True, False]
+    results = _results(data, max_count=1, max_bytes=len(b"%PDF-1.4\n"))
+    assert [type(item) for item in results] == [AttachmentRefusal, AttachmentPayload]
+    refusal, payload = results
+    assert refusal.reason_id == "decode_failed"
+    assert refusal.occurrence_ref == document.attachments[0].occurrence_path
+    assert refusal.detail is not None and f"declared_cte={cte}" in refusal.detail
+    # The refusal spent neither budget: the good attachment still fits max_count=1 and the byte ceiling.
+    assert payload.data == b"%PDF-1.4\n"

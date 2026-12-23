@@ -298,7 +298,7 @@ nothing: ``body_text`` returns the record and stores it nowhere, so this constan
 no manifest, no ``RunRecord`` and no document key.
 """
 
-ATTACHMENT_ACCESSOR_VERSION: Final[str] = "1"
+ATTACHMENT_ACCESSOR_VERSION: Final[str] = "2"
 """Version of the attachment-payload accessor (``emailextract/bodytext.py``, Turn BODY1).
 
 A **separate** constant from the body-text one because the two are separate contracts: one
@@ -315,4 +315,16 @@ ceilings and the reason each refusal records.
 
 Like the body-text constant it stamps nothing that is stored: no attachment byte and no
 digest of one is written to any record by this accessor.
+
+**"2" (attachment-bytes "do first")** moves it because three answers changed for unchanged
+message bytes, each from a payload to a refusal or from a wrong reason to the true one: a
+``.msg`` attachment that is not stored by value (by reference, an embedded message, OLE)
+is refused ``msg.attachment_method_unsupported`` instead of returned as a zero-byte file; a
+payload whose transfer decode fell back to the raw text is refused ``decode_failed`` instead
+of returned; and a ``.msg`` attachment whose stream could not be read is refused
+``extractor_error`` (the fault in ``detail``) instead of returned as a zero-byte file (the
+attach stage sizes its unread leaf 0, so the accessor's ``size_cap`` branch for it was never
+reached). No record shape and no walker byte moved, and no new reason id exists. The ledger's
+``attachment_payloads`` fingerprint is over the ``.eml`` corpus, which none of the three
+reaches, so its "2" lines equal its "1" lines.
 """

@@ -307,7 +307,7 @@ def test_the_two_accessor_components_are_keyed_by_their_own_constants() -> None:
     strings = behavior_ledger.version_strings()
     assert strings["body_text"] == versions.BODY_TEXT_VERSION == BODY_TEXT_VERSION
     assert strings["attachment_payloads"] == versions.ATTACHMENT_ACCESSOR_VERSION
-    assert ATTACHMENT_ACCESSOR_VERSION == "1"
+    assert ATTACHMENT_ACCESSOR_VERSION == "2"
     assert behavior_ledger.VERSION_CONSTANTS["body_text"] == "BODY_TEXT_VERSION"
     assert behavior_ledger.VERSION_CONSTANTS["attachment_payloads"] == "ATTACHMENT_ACCESSOR_VERSION"
     assert "body_text" in behavior_ledger.CORPUS_DEPENDENT
