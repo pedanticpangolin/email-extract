@@ -34,6 +34,13 @@ All notable changes to `email-extract`. The format follows
   The accessor changes leave the manifest unchanged. The behavior ledger gains `attachment_payloads` `2|corpus:N` lines equal to the
   `1|corpus:N` ones (that component fingerprints the `.eml` corpus, which none of these reach).
 
+### Added
+
+* **`attachment_payloads_msg`**, a behavior-ledger component keyed by `ATTACHMENT_ACCESSOR_VERSION` that
+  fingerprints `iter_attachment_payloads` over the committed `.msg` corpus, so the `.msg` refusals are pinned
+  and not only tested. `attachment_payloads` stays over the `.eml` corpus, so none of its recorded lines moves.
+  Its history starts at "2": the version-1 answer for a `.msg` was the defect.
+
 ### Fixed
 
 * **A by-value `.msg` attachment is always one attachment** (`MSG_PROJECTION_VERSION` `1` -> `2`). A

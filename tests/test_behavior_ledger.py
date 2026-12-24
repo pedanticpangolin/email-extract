@@ -140,7 +140,12 @@ def test_the_version_strings_point_at_the_names_to_bump() -> None:
     assert behavior_ledger.VERSION_CONSTANTS["msg_reader"] == "MSG_READER_VERSION"
     assert behavior_ledger.VERSION_CONSTANTS["msg_projection"] == "MSG_PROJECTION_VERSION"
     assert set(behavior_ledger.COMPONENTS) == set(strings)
-    assert set(behavior_ledger.MSG_COMPONENTS) == {"cfb", "msg_reader", "msg_projection"}
+    assert set(behavior_ledger.MSG_COMPONENTS) == {
+        "cfb",
+        "msg_reader",
+        "msg_projection",
+        "attachment_payloads_msg",
+    }
     # The core codec's version is not this package's to bump: no component is keyed
     # by it any more (Turn 0.5's re-key).
     assert all("docextract_core" not in name for name in behavior_ledger.VERSION_CONSTANTS.values())
@@ -407,6 +412,10 @@ def test_the_msg_components_are_keyed_by_their_own_constants() -> None:
     assert behavior_ledger.check() == []
 
 
+#: The version a component's ledger history starts at, where it is not 1.
+_FIRST_RECORDED_VERSION = {"attachment_payloads_msg": 2}
+
+
 def test_the_msg_corpus_is_a_second_list_and_moves_no_eml_line() -> None:
     """``corpus()`` stays ``.eml``-only (the golden's enumeration); ``.msg`` is its own list."""
     eml = behavior_ledger.discovered()
@@ -423,7 +432,10 @@ def test_the_msg_corpus_is_a_second_list_and_moves_no_eml_line() -> None:
     latest = behavior_ledger.latest_corpus(behavior_ledger.load_message_corpora())
     strings = behavior_ledger.version_strings()
     for component in behavior_ledger.MSG_COMPONENTS:
-        history = {f"{n}|corpus:{latest}" for n in range(1, int(strings[component]) + 1)}
+        # ``attachment_payloads_msg`` was added at its constant's version 2: the accessor's
+        # version-1 answer for a ``.msg`` was the defect, and a line is never recorded for it.
+        first = _FIRST_RECORDED_VERSION.get(component, 1)
+        history = {f"{n}|corpus:{latest}" for n in range(first, int(strings[component]) + 1)}
         assert set(ledger[component]) == history, ledger[component]
 
 

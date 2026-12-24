@@ -1811,6 +1811,7 @@ module: emailextract/bodytext.py
 module: emailextract/walk.py
 module: emailextract/msgcontainer.py
 module: emailextract/versions.py
+module: tools/behavior_ledger.py
 module: tests/ledger/behavior_ledger.json
 module: tests/test_attach_payloads.py
 module: tests/test_body_text.py
@@ -1824,6 +1825,7 @@ test: tests/test_attach_payloads.py::test_a_by_value_msg_attachment_is_still_ret
 test: tests/test_attach_payloads.py::test_a_refused_method_does_not_spend_the_count_or_byte_budget
 test: tests/test_attach_payloads.py::test_an_unreadable_msg_stream_is_extractor_error_with_the_fault_not_size_cap
 test: tests/test_attach_payloads.py::test_a_payload_whose_transfer_decode_fell_back_is_refused_decode_failed
+test: tests/test_attach_payloads.py::test_the_msg_half_of_the_accessor_is_pinned_by_its_own_ledger_component
 test: tests/test_attach_payloads.py::test_a_text_attachment_with_a_wrong_charset_is_returned_with_its_exact_bytes
 test: tests/test_attach_payloads.py::test_a_text_msg_attachment_with_undecodable_charset_bytes_is_returned
 test: tests/test_attach_payloads.py::test_a_msg_attachment_with_no_attach_method_is_refused_not_returned_empty

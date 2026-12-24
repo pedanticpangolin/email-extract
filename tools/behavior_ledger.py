@@ -91,6 +91,7 @@ COMPONENTS = (
     "msg_projection",
     "body_text",
     "attachment_payloads",
+    "attachment_payloads_msg",
 )
 
 #: Which constant a component's version string is built from -- what to bump.
@@ -103,6 +104,7 @@ VERSION_CONSTANTS = {
     "msg_projection": "MSG_PROJECTION_VERSION",
     "body_text": "BODY_TEXT_VERSION",
     "attachment_payloads": "ATTACHMENT_ACCESSOR_VERSION",
+    "attachment_payloads_msg": "ATTACHMENT_ACCESSOR_VERSION",
 }
 
 #: The components whose fingerprint is over the corpus. ``contracts`` is over the
@@ -115,12 +117,16 @@ CORPUS_DEPENDENT = (
     "msg_projection",
     "body_text",
     "attachment_payloads",
+    "attachment_payloads_msg",
 )
 
-#: The three Phase 1b components: each reads the committed ``.msg`` fixtures and never an
-#: ``.eml`` one, so a corpus version that carries both kinds gives each its own subset and
-#: the two readers never fingerprint the same input.
-MSG_COMPONENTS = ("cfb", "msg_reader", "msg_projection")
+#: The components that read the committed ``.msg`` fixtures and never an ``.eml`` one, so a
+#: corpus version that carries both kinds gives each its own subset and the two readers never
+#: fingerprint the same input: the three Phase 1b components and ``attachment_payloads_msg``,
+#: the attachment accessor's ``.msg`` half (a sibling of ``attachment_payloads``, which stays
+#: over the ``.eml`` corpus so none of its recorded lines moves; both are keyed by
+#: ``ATTACHMENT_ACCESSOR_VERSION``).
+MSG_COMPONENTS = ("cfb", "msg_reader", "msg_projection", "attachment_payloads_msg")
 
 #: The suffix that separates the two corpora inside one corpus version, and the suffixes
 #: the corpus source carries (``.eml`` for the walker's components, ``.msg`` for the three
@@ -452,6 +458,7 @@ def version_strings() -> dict[str, str]:
         "msg_projection": versions.MSG_PROJECTION_VERSION,
         "body_text": versions.BODY_TEXT_VERSION,
         "attachment_payloads": versions.ATTACHMENT_ACCESSOR_VERSION,
+        "attachment_payloads_msg": versions.ATTACHMENT_ACCESSOR_VERSION,
     }
 
 
@@ -697,11 +704,12 @@ def _msg_projection_shape(payload: bytes) -> Any:
 
 
 def _msg_pieces(payload: bytes) -> dict[str, Any]:
-    """One ``.msg`` file's three measured outputs, as plain JSON-ready data."""
+    """One ``.msg`` file's four measured outputs, as plain JSON-ready data."""
     return {
         "cfb": _cfb_shape(payload),
         "msg_reader": _msg_reader_shape(payload),
         "msg_projection": _msg_projection_shape(payload),
+        "attachment_payloads_msg": _attachment_payloads_shape(payload),
     }
 
 

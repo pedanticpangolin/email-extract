@@ -18,6 +18,9 @@
     "2|corpus:7": "a9a53f04ddbe35b1d629b2ce291f8db21f92cc4b4333ca2832e7f9b7e4351ffe",
     "2|corpus:8": "ba5cc218526f9035751b3d903909bebc4faf3a74b25ce8cbaa9ad2946f221784"
   },
+  "attachment_payloads_msg": {
+    "2|corpus:1": "865ef66e1d235bdad09b3d5043bc3fb89b2eebe866ab3d13009f1be78a4d1d33"
+  },
   "body_text": {
     "1|corpus:1": "af3cd4df79cea00a0e9ca65c6eb0946647d3804b9d429cc3e8b0422a48a8e5ae",
     "1|corpus:2": "d49c045b468f9e4fe1674ca897a2c7ef31eccee7449904acd32cb4ed27de2891",

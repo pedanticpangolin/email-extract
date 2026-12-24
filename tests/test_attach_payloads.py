@@ -625,3 +625,24 @@ def test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged(cte: str) -
 def test_other_unknown_encodings_are_still_refused(cte: str) -> None:
     results = _results(_eml_typed("application/pdf", cte, b"JVBERg=="))
     assert [r.reason_id for r in _refusals(results)] == ["decode_failed"]
+
+
+def test_the_msg_half_of_the_accessor_is_pinned_by_its_own_ledger_component() -> None:
+    """``attachment_payloads_msg`` fingerprints the ``.msg`` corpus under the same constant.
+
+    The ``.eml`` component never reaches a ``.msg`` method refusal, so a regression there
+    would move no recorded line; this one's rows carry the refusals.
+    """
+    assert "attachment_payloads_msg" in behavior_ledger.MSG_COMPONENTS
+    assert behavior_ledger.VERSION_CONSTANTS["attachment_payloads_msg"] == "ATTACHMENT_ACCESSOR_VERSION"
+    assert (
+        behavior_ledger.version_strings()["attachment_payloads_msg"]
+        == behavior_ledger.version_strings()["attachment_payloads"]
+    )
+    rows = behavior_ledger._attachment_payloads_shape((FIXTURES / "msg" / "msg_embedded_message.msg").read_bytes())
+    assert rows == [["refused", "1.2@0", _METHOD_UNSUPPORTED]]
+    ledger = behavior_ledger.load_ledger()
+    latest = behavior_ledger.latest_corpus(behavior_ledger.load_message_corpora())
+    assert f"{behavior_ledger.version_strings()['attachment_payloads_msg']}|corpus:{latest}" in ledger[
+        "attachment_payloads_msg"
+    ]
