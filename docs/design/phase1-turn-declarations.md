@@ -21,7 +21,6 @@ Every turn below is **owner-committed before the next** ("owner commit: yes"); T
 module: emailextract/ids.py
 module: emailextract/versions.py
 module: emailextract/model.py
-module: emailextract/walk.py
 module: emailextract/evals/l1.py
 module: emailextract/evals/labels.py
 module: tools/runboth.py
@@ -1805,4 +1804,39 @@ test: tests/test_attach_payloads.py::test_the_bounds_are_validated
 test: tests/test_attach_payloads.py::test_the_defaults_are_documented_numbers
 test: tests/test_attach_payloads.py::test_no_attachment_byte_reaches_a_record
 stop: after the two accessors, the typed labels, the two ledger components, the mutation table and the note; nothing is committed and nothing is released
+```
+
+```declaration turn=BODY1-attachment-bytes
+module: emailextract/bodytext.py
+module: emailextract/walk.py
+module: tests/golden/eml_golden.json
+module: tests/ledger/label_ledger.json
+module: emailextract/walk.py
+module: emailextract/msgcontainer.py
+module: emailextract/versions.py
+module: tools/behavior_ledger.py
+module: tests/ledger/behavior_ledger.json
+module: tests/test_attach_payloads.py
+module: tests/test_body_text.py
+module: tests/test_behavior_ledger.py
+module: tests/test_phase1b_report.py
+module: tests/test_turn_declarations.py
+module: docs/design/phase1-turn-declarations.md
+module: CHANGELOG.md
+test: tests/test_attach_payloads.py::test_a_msg_attachment_stored_other_than_by_value_is_refused_not_returned_empty
+test: tests/test_attach_payloads.py::test_a_by_value_msg_attachment_is_still_returned
+test: tests/test_attach_payloads.py::test_a_refused_method_does_not_spend_the_count_or_byte_budget
+test: tests/test_attach_payloads.py::test_an_unreadable_msg_stream_is_extractor_error_with_the_fault_not_size_cap
+test: tests/test_attach_payloads.py::test_a_payload_whose_transfer_decode_fell_back_is_refused_decode_failed
+test: tests/test_attach_payloads.py::test_the_msg_half_of_the_accessor_is_pinned_by_its_own_ledger_component
+test: tests/test_attach_payloads.py::test_a_text_attachment_with_a_wrong_charset_is_returned_with_its_exact_bytes
+test: tests/test_attach_payloads.py::test_a_text_msg_attachment_with_undecodable_charset_bytes_is_returned
+test: tests/test_attach_payloads.py::test_a_msg_attachment_with_no_attach_method_is_refused_not_returned_empty
+test: tests/test_attach_payloads.py::test_missing_padding_base64_and_quoted_printable_damage_are_unchanged
+test: tests/test_attach_payloads.py::test_a_by_value_msg_attachment_tagged_multipart_is_one_leaf
+test: tests/test_attach_payloads.py::test_control_characters_in_a_msg_mime_tag_or_content_id_inject_nothing
+test: tests/test_attach_payloads.py::test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged
+test: tests/test_attach_payloads.py::test_other_unknown_encodings_are_still_refused
+test: tests/test_attach_payloads.py::test_x_base64_is_decoded_as_base64
+stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released
 ```

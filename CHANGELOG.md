@@ -4,6 +4,55 @@ All notable changes to `email-extract`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+* **`iter_attachment_payloads` refuses more of what it cannot return as the file** (`ATTACHMENT_ACCESSOR_VERSION`
+  `1` -> `2`; the accessor's answer changes for unchanged message bytes). No new reason id and no record
+  shape moved:
+  * a `.msg` attachment that is not stored by value (by reference 2/3/4, an embedded message 5, OLE 6) is
+    refused `msg.attachment_method_unsupported` (detail `"<index>:<method>"`) instead of returned as a
+    zero-byte payload;
+  * a payload whose transfer decode fell back to the raw text (damaged base64, an unknown
+    `Content-Transfer-Encoding`) is refused `decode_failed` instead of returned;
+  * a `.msg` attachment whose stream could not be read is refused `extractor_error`, the fault in `detail`,
+    instead of returned as a zero-byte payload;
+  * a `.msg` attachment with no attach-method property (`0x3705`) is refused
+    `msg.attachment_method_unsupported`, detail `"<index>:none"`, instead of returned as a zero-byte payload.
+
+  Only the **transfer** decode makes a payload "not the file": a text attachment whose charset did not decode
+  (declared `utf-8` over cp1252 bytes, an unknown charset name, bytes cp1252 leaves undefined) is returned
+  with its exact bytes, as before. Not changed, on purpose: base64 with missing padding is still refused
+  `decode_failed` and quoted-printable damage is still not detected. An empty `Content-Transfer-Encoding`, `7-bit`, `8-bit` and
+  their `;`-suffixed forms are returned as identity; the manifest's decode chain still records the fallback.
+
+  Not detected, and still returned as a payload: a `.msg` stream shorter than its stated length, an `.eml`
+  part with no empty line after its headers, and the cut-off last part of a truncated multipart.
+
+  The accessor changes leave the manifest unchanged. The behavior ledger gains `attachment_payloads` `2|corpus:N` lines equal to the
+  `1|corpus:N` ones (that component fingerprints the `.eml` corpus, which none of these reach).
+
+### Added
+
+* **`attachment_payloads_msg`**, a behavior-ledger component keyed by `ATTACHMENT_ACCESSOR_VERSION` that
+  fingerprints `iter_attachment_payloads` over the committed `.msg` corpus, so the `.msg` refusals are pinned
+  and not only tested. `attachment_payloads` stays over the `.eml` corpus, so none of its recorded lines moves.
+  Its history starts at "2": the version-1 answer for a `.msg` was the defect.
+
+### Fixed
+
+* **A by-value `.msg` attachment is always one attachment** (`MSG_PROJECTION_VERSION` `1` -> `2`). A
+  `multipart/*` mime tag (for example a clear-signed `smime.p7m`) used to drop it from the manifest and the
+  payloads, or replace it with its inner parts; a tag with no media type could drop it too. Such tags are now
+  projected as `application/octet-stream`, so these messages' manifests change.
+* **Control characters in a `.msg` attachment's mime tag or Content-ID** are removed before they are written
+  into the projected headers, so a CR or LF can no longer add headers or move into the payload.
+* **`x-base64` is decoded as base64** (`DECODE_CHAIN_VERSION` `2` -> `3`; owner-approved 2026-12-24). It was
+  an unknown transfer encoding: the raw text was kept and `fallback_fired` set. `declared_cte` still records
+  the name as sent. Every document store key moves with the version; `tests/golden/eml_golden.json` is
+  re-recorded and the `walk` and `decode_chain` ledger components gain their "3" lines.
+
 ## 0.2.0 (2026-10-16)
 
 The **Phase 1b `.msg` reader**: an Outlook/OLE-CFB message is read into the same `EmailDocument`

@@ -66,8 +66,9 @@ from . import ingest as ingest_module
 from . import parse
 from . import walk as walk_module
 from .assemble import selected_body_text
-from .container import EmlContainer
+from .container import EmlContainer, span_lookup
 from .mediatype import effective_media_type_in
+from .msgcontainer import AttachmentFact
 from .model import BodyView, DecorativeHintState, HitLocation, Span, TriState
 from .versions import (
     ATTACHMENT_ACCESSOR_VERSION,
@@ -125,8 +126,30 @@ REASON_CID_UNREFERENCED: Final[str] = "attach.cid_unreferenced"
 
 #: The D6 failed reason, re-used for "a stage raised on this message's content": exactly the
 #: reason ``assemble`` records for the same condition (its one guard), so a caller sees one
-#: vocabulary for one fact.
+#: vocabulary for one fact. Also the reason for a ``.msg`` attachment whose stream could not
+#: be read (the fact's ``fault`` is the detail).
 REASON_EXTRACTOR_ERROR: Final[str] = "extractor_error"
+
+#: The D6 failed reason for a payload whose transfer decode fell back to the raw text
+#: (the CTE half of ``decode_chain.fallback_fired``, ``used_cte is None``): those bytes are not the
+#: file, so none are returned. A charset-ladder fallback is not this: it never alters a byte.
+REASON_DECODE_FAILED: Final[str] = "decode_failed"
+
+#: Declared transfer encodings the walker does not know (so it records a fallback) but which
+#: change no byte: an empty value and the misspellings of the identity encodings, compared
+#: after a trailing ``;`` is dropped. The walker's recorded decode chain is not touched.
+_IDENTITY_CTE_SPELLINGS: Final[frozenset[str]] = frozenset(
+    ("", "7bit", "8bit", "binary", "7-bit", "8-bit")
+)
+
+#: The registered ``msg`` gap id for an attachment method the container reads no bytes for
+#: (``msgcontainer.GAP_ATTACHMENT_METHOD_UNSUPPORTED``), re-stated as the refusal reason for
+#: every ``.msg`` attachment whose method is not "by value": by-reference (2, 3, 4), an
+#: embedded message (5) and OLE (6). The detail is ``"<index>:<method>"``, as the gap's is.
+REASON_ATTACHMENT_METHOD_UNSUPPORTED: Final[str] = "msg.attachment_method_unsupported"
+
+#: The MAPI ``PidTagAttachMethod`` value whose bytes the container reads (``mapi.METHOD_BY_VALUE``).
+_METHOD_BY_VALUE: Final[int] = 1
 
 
 # ------------------------------------------------------------------------- the records
@@ -205,8 +228,16 @@ class AttachmentRefusal:
     ``reason_id`` is one of ``size_cap`` (over ``max_bytes``), ``total_size_cap`` (the
     running total would exceed ``max_bytes``), ``part_count_cap`` (``max_count`` payloads
     were already yielded), ``attach.cid_unreferenced`` (the decorative rule skipped it;
-    ``detail`` is that rule's id) or the entry point's own reason when the message itself
-    could not be read (then ``occurrence_ref`` is ``""`` -- nothing was enumerated).
+    ``detail`` is that rule's id), ``msg.attachment_method_unsupported`` (a ``.msg``
+    attachment that is not stored by value -- by reference, an embedded message or OLE, or
+    with no method property at all -- so the container holds no bytes for it; ``detail`` is
+    ``"<index>:<method>"``, ``"<index>:none"`` for the last),
+    ``decode_failed`` (the transfer decode fell back to the raw text, so the bytes are not
+    the file; a charset-ladder fallback on a text part does not count), ``extractor_error``
+    (a stage raised, or a ``.msg`` attachment's stream could not be read; ``detail`` names
+    the fault) or the entry point's own reason when the
+    message itself could not be read (then ``occurrence_ref`` is ``""`` -- nothing was
+    enumerated).
     ``detail`` is prose for a human, never a value a caller should parse.
     """
 
@@ -344,6 +375,44 @@ def body_text(
     )
 
 
+def _transfer_decode_lost(chain: object) -> bool:
+    """Whether the walker's fallback means these bytes are not the file.
+
+    ``fallback_fired`` is also set by the charset ladder, which changes no byte; only a
+    transfer decode that fell back (``used_cte is None``) counts, and not when the declared
+    value is only a misspelt identity encoding.
+    """
+    if not chain.fallback_fired or chain.used_cte is not None:
+        return False
+    declared = (chain.declared_cte or "").rstrip("; \t")
+    return declared not in _IDENTITY_CTE_SPELLINGS
+
+
+def _msg_attachment_facts(container: object, stage: attach_stage.Attachments) -> dict[str, AttachmentFact]:
+    """``{part path: AttachmentFact}`` for a ``.msg`` container, ``{}`` for every other one.
+
+    The join is the one ``assemble`` makes: a part's raw span indexes the span table, whose
+    row carries the ``source_stream`` the fact is keyed by -- never a virtual offset or a
+    ``part_id`` held in a record.
+    """
+    facts = getattr(container, "attachment_facts", None)
+    span_table = span_lookup(container)
+    if not facts or span_table is None:
+        return {}
+    by_stream = {fact.source_stream: fact for fact in facts}
+    # A leaf whose stream could not be read is emitted as a synthetic row named for its
+    # ordinal (``msgcontainer``: ``synthetic:attachment:<index + 1>``), while its fact keeps
+    # the stream it tried to read; both names reach the same fact.
+    by_stream.update({f"synthetic:attachment:{fact.index + 1}": fact for fact in facts})
+    joined: dict[str, AttachmentFact] = {}
+    for item in stage.facts:
+        row = span_table.get((item.part.raw_span.offset, item.part.raw_span.length))
+        fact = by_stream.get(getattr(row, "source_stream", None))
+        if fact is not None:
+            joined[item.part.path] = fact
+    return joined
+
+
 def iter_attachment_payloads(
     source: object,
     *,
@@ -371,10 +440,30 @@ def iter_attachment_payloads(
 
     Payloads are the walker's own decode (``text.decoded_payload``: base64, quoted-printable
     or identity), so ``data`` is exactly what the manifest hashed for that occurrence. An
-    attachment that is itself a message (``message/rfc822``, an attached ``.msg``) **is
-    returned as its own bytes and never opened here**: recursion depth, routing and nesting
-    are the caller's concern. No byte of any payload is stored, logged or cached by this
-    library.
+    attachment that is itself a message (``message/rfc822``, a by-value attached ``.msg``)
+    **is returned as its own bytes and never opened here**: recursion depth, routing and
+    nesting are the caller's concern. No byte of any payload is stored, logged or cached by
+    this library.
+
+    **What is refused rather than returned.** A ``.msg`` attachment the container holds
+    no bytes for (by reference, an embedded message, OLE) is refused
+    ``msg.attachment_method_unsupported`` rather than returned as a zero-byte file; one
+    whose stream could not be read is refused ``extractor_error`` with the fault as detail;
+    and one whose transfer decode fell back to the raw text (damaged base64, an unknown
+    ``Content-Transfer-Encoding``) is refused ``decode_failed``. An empty value or ``7-bit``,
+    ``8-bit`` and their ``;``-suffixed forms are read as identity, not refused. The manifest
+    still records each of these occurrences as it always has.
+
+    **A payload is not proof the file is whole.** None of these is detected, and each can
+    return empty, partial or damaged bytes as a payload:
+
+    * a ``.msg`` attachment whose stream is shorter than the length its property table states;
+    * an ``.eml`` part with no empty line after its headers (the body is read as headers);
+    * a truncated multipart (no closing delimiter), whose last part is cut off;
+    * damaged quoted-printable, or base64 cut on a four-character boundary.
+
+    A text part with no ``Content-Disposition: attachment`` is a body view, not an
+    occurrence, so it yields no result at all even when it has a filename.
     """
     if isinstance(max_count, bool) or not isinstance(max_count, int) or max_count < 0:
         raise ValueError(f"max_count must be an int >= 0, got {max_count!r}")
@@ -404,6 +493,7 @@ def iter_attachment_payloads(
         return
     by_path = {part.path: part for part in result.parts}
     capped = {skip.locator: skip for skip in stage.caps}
+    msg_facts = _msg_attachment_facts(container, stage)
     remaining_bytes = max_bytes
     yielded = 0
     for item in stage.facts:
@@ -432,6 +522,42 @@ def iter_attachment_payloads(
                     f"the walker skipped this part: cap_value_bytes={skip.cap_value_bytes}, "
                     f"declared_size={skip.declared_size}"
                 ),
+            )
+            continue
+        fact = msg_facts.get(item.part.path)
+        if fact is not None and fact.method is not None and fact.method != _METHOD_BY_VALUE:
+            yield AttachmentRefusal(
+                occurrence_ref=reference,
+                reason_id=REASON_ATTACHMENT_METHOD_UNSUPPORTED,
+                detail=f"{fact.index}:{fact.method}",
+            )
+            continue
+        if fact is not None and fact.size is None and fact.fault is not None:
+            # The stage reports this occurrence as a zero-byte leaf (size 0, not ``None``),
+            # so the fact is the only place that says no stream was read.
+            yield AttachmentRefusal(
+                occurrence_ref=reference,
+                reason_id=REASON_EXTRACTOR_ERROR,
+                detail=f"the .msg attachment stream could not be read: {fact.fault}",
+            )
+            continue
+        if _transfer_decode_lost(item.part.decode_chain):
+            yield AttachmentRefusal(
+                occurrence_ref=reference,
+                reason_id=REASON_DECODE_FAILED,
+                detail=(
+                    "the transfer decode fell back to the raw text: "
+                    f"declared_cte={item.part.decode_chain.declared_cte}"
+                ),
+            )
+            continue
+        if fact is not None and fact.method is None:
+            # No ``0x3705`` property: the container reads no stream for the leaf, so the stage's
+            # zero-byte leaf is not the file (a faulted row was refused above, with its fault).
+            yield AttachmentRefusal(
+                occurrence_ref=reference,
+                reason_id=REASON_ATTACHMENT_METHOD_UNSUPPORTED,
+                detail=f"{fact.index}:none",
             )
             continue
         size = item.size_bytes

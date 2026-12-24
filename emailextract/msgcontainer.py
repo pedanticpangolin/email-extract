@@ -324,6 +324,29 @@ def _filename_parameter(name: str) -> str:
     return "filename*=utf-8''" + quote(name, safe="")
 
 
+#: C0 controls and DEL, tab excepted: none may reach a synthetic header line.
+_HEADER_CONTROLS = {code: None for code in (*range(9), *range(10, 32), 127)}
+
+
+def _header_text_of(value: str) -> str:
+    """``value`` with every control character but tab removed, so it stays on its own line."""
+    return value.translate(_HEADER_CONTROLS)
+
+
+def _leaf_media_type(mime_tag: "str | None") -> str:
+    """The ``Content-Type`` for a by-value attachment leaf: never one that stops it being a leaf.
+
+    The stored bytes are the file whatever the tag says. A ``multipart/*`` tag would make the
+    walker split them into parts (or the attachment stage drop the part as a container), and a
+    tag with no media token would make it a body view; both are written as ``OCTET_STREAM``.
+    """
+    media = _header_text_of(mime_tag or "")
+    token = media.split(";", 1)[0].strip().lower()
+    if not token or token.startswith("multipart/"):
+        return OCTET_STREAM
+    return media
+
+
 def _storage_tree_sha256(cfb_file: "cfb.CfbFile", storage: str) -> "str | None":
     """The canonical digest over every entry under ``storage`` (D4).
 
@@ -1269,7 +1292,7 @@ class MsgContainer:
 
     def _attachment_headers(self, fact: AttachmentFact) -> bytes:
         """The synthetic ``Content-*`` line block for one attachment leaf (D2/D3/D4)."""
-        media = fact.mime_tag or OCTET_STREAM
+        media = _leaf_media_type(fact.mime_tag)
         lines = [f"Content-Type: {media}\r\n"]
         disposition = "inline" if fact.inline else "attachment"
         if fact.filename_raw is not None:
@@ -1279,7 +1302,7 @@ class MsgContainer:
         else:
             lines.append(f"Content-Disposition: {disposition}\r\n")
         if fact.cid is not None:
-            cid = fact.cid
+            cid = _header_text_of(fact.cid)
             if not (cid.startswith("<") and cid.endswith(">")):
                 cid = f"<{cid}>"
             lines.append(f"Content-ID: {cid}\r\n")

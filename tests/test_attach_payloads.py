@@ -42,6 +42,11 @@ from emailextract.ids import sha256_hex  # noqa: E402
 from emailextract.msgcontainer import MsgContainer  # noqa: E402
 from emailextract.model import TriState, record_to_bytes  # noqa: E402
 from emailextract.parse import Limits  # noqa: E402
+from emailextract.walk import walk  # noqa: E402
+
+from test_msg_attachments import _attachment, _message, _patch_stream_size, stream, storage  # noqa: E402
+from support import mapi_table  # noqa: E402
+from emailextract import cfb  # noqa: E402
 
 FIXTURES = ROOT / "fixtures"
 LIMITS = Limits.untrusted()
@@ -326,3 +331,325 @@ def _many_attachment_message(*, count: int, size: int) -> bytes:
         )
     chunks.append(b"--" + boundary.encode("ascii") + b"--")
     return head + b"".join(chunks)
+
+
+# ---------------------------------------------- attachment-bytes "do first": refuse, never fake
+
+
+_METHOD_UNSUPPORTED = "msg.attachment_method_unsupported"
+
+
+def _msg_results(name: str):
+    return _results(FIXTURES / "msg" / f"{name}.msg")
+
+
+@pytest.mark.parametrize(
+    ("name", "details"),
+    [
+        ("msg_embedded_message", ["0:5"]),
+        ("msg_embedded_depth_two", ["0:5"]),
+        ("msg_attachment_by_reference", ["0:2", "1:3", "2:4"]),
+        ("msg_attachment_ole", ["0:6"]),
+    ],
+)
+def test_a_msg_attachment_stored_other_than_by_value_is_refused_not_returned_empty(
+    name: str, details: list[str]
+) -> None:
+    """Methods 2/3/4 (reference), 5 (embedded message) and 6 (OLE) hold no bytes: a refusal."""
+    results = _msg_results(name)
+    assert _payloads(results) == []
+    refusals = _refusals(results)
+    assert [item.reason_id for item in refusals] == [_METHOD_UNSUPPORTED] * len(details)
+    assert [item.detail for item in refusals] == details
+    # One result per occurrence, joined to the manifest by occurrence_ref.
+    document = assemble(_container(FIXTURES / "msg" / f"{name}.msg"), limits=LIMITS)
+    assert [item.occurrence_ref for item in refusals] == [
+        o.occurrence_path for o in document.attachments
+    ]
+
+
+def test_a_by_value_msg_attachment_is_still_returned() -> None:
+    """The refusal is by method: a by-value attachment, even a zero-length one, is a payload."""
+    data = _message(
+        _attachment(1, method=1, long="a.bin", data=b"abc"),
+        _attachment(2, method=1, long="empty.bin", data=b""),
+        _attachment(3, method=5, long="inner.msg"),
+    )
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload, AttachmentPayload, AttachmentRefusal]
+    assert [item.data for item in _payloads(results)] == [b"abc", b""]
+    assert _refusals(results)[0].reason_id == _METHOD_UNSUPPORTED
+
+
+def test_a_refused_method_does_not_spend_the_count_or_byte_budget() -> None:
+    data = _message(
+        _attachment(1, method=5, long="inner.msg"),
+        _attachment(2, method=1, long="a.bin", data=b"abc"),
+    )
+    results = _results(data, max_count=1, max_bytes=3)
+    assert [type(item) for item in results] == [AttachmentRefusal, AttachmentPayload]
+
+
+def test_an_unreadable_msg_stream_is_extractor_error_with_the_fault_not_size_cap() -> None:
+    """A by-value stream that is absent or whose chain ends early names the fault."""
+    absent = _results(_message(_attachment(1, method=1, long="a.bin", declared_data=64)))
+    assert _payloads(absent) == []
+    assert [(r.reason_id, r.detail) for r in _refusals(absent)] == [
+        ("extractor_error", "the .msg attachment stream could not be read: stream_absent")
+    ]
+
+    intact = _message(_attachment(1, method=1, long="a.bin", data=b"x" * 5000))
+    opened = cfb.open_cfb(intact)
+    assert isinstance(opened, cfb.CfbFile)
+    path = next(e.path for e in opened.entries if e.path.endswith("__substg1.0_37010102"))
+    short = _results(_patch_stream_size(intact, path, 10_000_000))
+    assert _payloads(short) == []
+    assert [(r.reason_id, r.detail) for r in _refusals(short)] == [
+        ("extractor_error", "the .msg attachment stream could not be read: stream_short_chain")
+    ]
+    assert all(r.reason_id != "size_cap" for r in _refusals(absent + short))
+
+
+def _eml(*parts: tuple[str, bytes]) -> bytes:
+    """A synthetic multipart/mixed message: a text body then one attachment per ``(cte, body)``."""
+    out = [
+        b"From: a@example.test\r\nTo: b@example.test\r\nSubject: synthetic\r\n",
+        b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XB\r\n\r\n",
+        b"--XB\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+    ]
+    for index, (cte, body) in enumerate(parts, start=1):
+        out.append(
+            b"--XB\r\nContent-Type: application/pdf\r\n"
+            + f"Content-Disposition: attachment; filename=f{index}.pdf\r\n".encode()
+            + f"Content-Transfer-Encoding: {cte}\r\n\r\n".encode()
+            + body
+            + b"\r\n"
+        )
+    out.append(b"--XB--\r\n")
+    return b"".join(out)
+
+
+_GOOD_B64 = b"JVBERi0xLjQK"  # "%PDF-1.4\n"
+
+
+@pytest.mark.parametrize(
+    ("cte", "body"),
+    [
+        ("base64", _GOOD_B64 + b"A"),  # a bad length
+        ("base64", b"JVBERi0x*jQK"),  # a non-alphabet character
+        ("base64", _GOOD_B64[:-2]),  # a truncated final quantum
+        ("x-uuencode", b"begin 644 f.pdf\r\n#0V%T\r\nend"),  # an unknown transfer encoding
+    ],
+)
+def test_a_payload_whose_transfer_decode_fell_back_is_refused_decode_failed(
+    cte: str, body: bytes
+) -> None:
+    data = _eml((cte, body), ("base64", _GOOD_B64))
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    # The premise: the manifest's own decode chain records the fallback for the first part only.
+    assert [o.decode_chain.fallback_fired for o in document.attachments] == [True, False]
+    results = _results(data, max_count=1, max_bytes=len(b"%PDF-1.4\n"))
+    assert [type(item) for item in results] == [AttachmentRefusal, AttachmentPayload]
+    refusal, payload = results
+    assert refusal.reason_id == "decode_failed"
+    assert refusal.occurrence_ref == document.attachments[0].occurrence_path
+    assert refusal.detail is not None and f"declared_cte={cte}" in refusal.detail
+    # The refusal spent neither budget: the good attachment still fits max_count=1 and the byte ceiling.
+    assert payload.data == b"%PDF-1.4\n"
+
+
+# ------------------------------- review of PR 5: refuse only what is not the file, and no more
+
+
+def _eml_typed(content_type: str, cte: str | None, body: bytes) -> bytes:
+    """A synthetic multipart/mixed message with one attachment of the given type and CTE."""
+    head = (
+        b"From: a@example.test\r\nTo: b@example.test\r\nSubject: synthetic\r\n"
+        b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XB\r\n\r\n"
+        b"--XB\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+        b"--XB\r\nContent-Type: " + content_type.encode() + b"\r\n"
+        b'Content-Disposition: attachment; filename="f.dat"\r\n'
+    )
+    if cte is not None:
+        head += b"Content-Transfer-Encoding: " + cte.encode() + b"\r\n"
+    return head + b"\r\n" + body + b"\r\n--XB--\r\n"
+
+
+@pytest.mark.parametrize(
+    ("content_type", "cte", "body"),
+    [
+        ("text/csv; charset=utf-8", "8bit", b"caf\xe9;1"),  # declared utf-8, cp1252 bytes
+        ("text/csv", None, b"a;b\r\n\x8d\x9d;1"),  # no charset, bytes cp1252 leaves undefined
+        ("text/plain; charset=x-unknown", "8bit", b"hello"),  # a charset name no codec knows
+        ("text/plain", None, b"x\x81y"),
+        ("text/plain; charset=utf-8", "quoted-printable", b"caf=E9"),  # QP decode, then a bad charset
+    ],
+)
+def test_a_text_attachment_with_a_wrong_charset_is_returned_with_its_exact_bytes(
+    content_type: str, cte: str | None, body: bytes
+) -> None:
+    """Only the transfer decode can make the payload not-the-file; the charset ladder never edits bytes."""
+    data = _eml_typed(content_type, cte, body)
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    # The premise: the walker's chain does record a fallback here, and it is the charset's.
+    assert [o.decode_chain.fallback_fired for o in document.attachments] == [True]
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    expected = b"caf\xe9" if cte == "quoted-printable" else body
+    assert results[0].data == expected
+    assert sha256_hex(results[0].data) == document.attachments[0].sha256
+
+
+def test_a_text_msg_attachment_with_undecodable_charset_bytes_is_returned() -> None:
+    raw = b"x\x81\x8d\x9dy"
+    results = _results(_message(_attachment(0, method=1, long="a.txt", mime="text/plain", data=raw)))
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == raw
+
+
+def test_a_msg_attachment_with_no_attach_method_is_refused_not_returned_empty() -> None:
+    """No 0x3705 property: the container reads no stream, so the stage's zero-byte leaf is not the file."""
+    entries = []
+    kids = []
+    name = "a.pdf".encode("utf-16-le")
+    entries.append(mapi_table.variable_entry(0x3707, 0x001F, len(name)))
+    kids.append(stream(mapi_table.substg_name(0x3707, 0x001F), name))
+    payload = b"%PDF-1.4 realbytes"
+    entries.append(mapi_table.variable_entry(0x3701, 0x0102, len(payload)))
+    kids.append(stream("__substg1.0_37010102", payload))
+    attachment = storage(
+        "__attach_version1.0_#00000000",
+        stream("__properties_version1.0", mapi_table.sub_table(entries)),
+        *kids,
+    )
+    results = _results(_message(attachment))
+    assert _payloads(results) == []
+    assert [(r.reason_id, r.detail) for r in _refusals(results)] == [
+        (_METHOD_UNSUPPORTED, "0:none")
+    ]
+
+
+@pytest.mark.parametrize("cte", ["x-base64", "X-Base64", " x-base64 "])
+def test_x_base64_is_decoded_as_base64(cte: str) -> None:
+    data = _eml_typed("application/pdf", cte, _GOOD_B64 + b"\r\n")
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    assert [o.decode_chain.fallback_fired for o in document.attachments] == [False]
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == b"%PDF-1.4\n"
+    assert sha256_hex(results[0].data) == document.attachments[0].sha256
+
+
+def test_missing_padding_base64_and_quoted_printable_damage_are_unchanged() -> None:
+    """Deliberately left as the PR has them: missing padding is refused, quoted-printable is never checked."""
+    padded = _results(_eml_typed("application/pdf", "base64", _GOOD_B64[:-1]))
+    assert [r.reason_id for r in _refusals(padded)] == ["decode_failed"]
+    qp = _results(_eml_typed("application/pdf", "quoted-printable", b"=ZZ=4"))
+    assert [type(item) for item in qp] == [AttachmentPayload]
+    assert qp[0].data == b"=ZZ=4"
+
+
+# ------------------------------- second review of PR 5: multipart tags, header injection, identity CTE
+
+
+def _msg_one(**kwargs: object) -> bytes:
+    fields: dict[str, object] = {"method": 1, "long": "a.pdf", "mime": "application/pdf", "data": b"%PDF-1.4 x"}
+    fields.update(kwargs)
+    return _message(_attachment(0, **fields))  # type: ignore[arg-type]
+
+
+_SIGNED = b"Content-Type: multipart/signed; boundary=S\r\n\r\n--S\r\n\r\nsigned\r\n--S--\r\n"
+
+
+@pytest.mark.parametrize(
+    "mime",
+    [
+        "multipart/signed",
+        "multipart/related",
+        'multipart/signed; boundary="S"',
+        "  MultiPart/Mixed; boundary=S",
+        "multi\r\npart/signed; boundary=S",  # a multipart only once the CR/LF are stripped
+        ";boundary=S",  # no media token at all
+        " ",
+    ],
+)
+def test_a_by_value_msg_attachment_tagged_multipart_is_one_leaf(mime: str) -> None:
+    data = _msg_one(long="smime.p7m", mime=mime, data=_SIGNED, flags=4)
+    document = assemble(MsgContainer(data), limits=LIMITS)
+    assert [o.sha256 for o in document.attachments] == [sha256_hex(_SIGNED)]
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == _SIGNED
+    assert results[0].media_type == "application/octet-stream"
+
+
+@pytest.mark.parametrize("field", ["mime", "cid"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "application/pdf\r\n",
+        "application/pdf\n\n",
+        "application/pdf\r\r",
+        "x\r\n\r\ny",
+        "text/plain\r\nContent-Transfer-Encoding: base64",
+        "a\x00b\x0bc\x0cd\x7fe",
+    ],
+)
+def test_control_characters_in_a_msg_mime_tag_or_content_id_inject_nothing(
+    field: str, value: str
+) -> None:
+    raw = b"SGVsbG8="
+    data = _msg_one(data=raw, **{field: value})
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == raw
+    assert results[0].filename == "a.pdf"
+    container = MsgContainer(data)
+    part = walk(container).parts[-1]
+    expected = ["content-type", "content-disposition", "content-transfer-encoding"]
+    if field == "cid":
+        expected.insert(2, "content-id")
+    assert [item.name.lower() for item in part.header_fields] == expected
+
+
+@pytest.mark.parametrize(
+    "cte", ["7-bit", "8-bit", "7BIT;", "7bit;", "8bit;", "binary;", "7-Bit ;", "", "   "]
+)
+def test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged(cte: str) -> None:
+    body = b"%PDF-1.4 caf\xe9 =41"
+    data = _eml_typed("application/pdf", cte, body)
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    # The walker's recorded chain is untouched: it still says it did not know the encoding.
+    chain = document.attachments[0].decode_chain
+    assert (chain.used_cte, chain.fallback_fired) == (None, True)
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == body
+    assert sha256_hex(results[0].data) == document.attachments[0].sha256
+
+
+@pytest.mark.parametrize("cte", ["base64;", "7bit; x=1", "7 bit", "9bit", "none", "x-uuencode"])
+def test_other_unknown_encodings_are_still_refused(cte: str) -> None:
+    results = _results(_eml_typed("application/pdf", cte, b"JVBERg=="))
+    assert [r.reason_id for r in _refusals(results)] == ["decode_failed"]
+
+
+def test_the_msg_half_of_the_accessor_is_pinned_by_its_own_ledger_component() -> None:
+    """``attachment_payloads_msg`` fingerprints the ``.msg`` corpus under the same constant.
+
+    The ``.eml`` component never reaches a ``.msg`` method refusal, so a regression there
+    would move no recorded line; this one's rows carry the refusals.
+    """
+    assert "attachment_payloads_msg" in behavior_ledger.MSG_COMPONENTS
+    assert behavior_ledger.VERSION_CONSTANTS["attachment_payloads_msg"] == "ATTACHMENT_ACCESSOR_VERSION"
+    assert (
+        behavior_ledger.version_strings()["attachment_payloads_msg"]
+        == behavior_ledger.version_strings()["attachment_payloads"]
+    )
+    rows = behavior_ledger._attachment_payloads_shape((FIXTURES / "msg" / "msg_embedded_message.msg").read_bytes())
+    assert rows == [["refused", "1.2@0", _METHOD_UNSUPPORTED]]
+    ledger = behavior_ledger.load_ledger()
+    latest = behavior_ledger.latest_corpus(behavior_ledger.load_message_corpora())
+    assert f"{behavior_ledger.version_strings()['attachment_payloads_msg']}|corpus:{latest}" in ledger[
+        "attachment_payloads_msg"
+    ]
