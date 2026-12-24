@@ -529,12 +529,19 @@ def test_a_msg_attachment_with_no_attach_method_is_refused_not_returned_empty() 
     ]
 
 
-def test_missing_padding_base64_and_quoted_printable_damage_are_unchanged() -> None:
-    """Deliberately left as the PR has them: missing padding is refused, quoted-printable is never checked.
+@pytest.mark.parametrize("cte", ["x-base64", "X-Base64", " x-base64 "])
+def test_x_base64_is_decoded_as_base64(cte: str) -> None:
+    data = _eml_typed("application/pdf", cte, _GOOD_B64 + b"\r\n")
+    document = assemble(EmlContainer(data), limits=LIMITS)
+    assert [o.decode_chain.fallback_fired for o in document.attachments] == [False]
+    results = _results(data)
+    assert [type(item) for item in results] == [AttachmentPayload]
+    assert results[0].data == b"%PDF-1.4\n"
+    assert sha256_hex(results[0].data) == document.attachments[0].sha256
 
-    ``x-base64`` is refused ``decode_failed`` too (an unknown transfer encoding); decoding it as base64
-    moves the walker's decode chain, so it waits for an owner-approved golden and label-ledger change.
-    """
+
+def test_missing_padding_base64_and_quoted_printable_damage_are_unchanged() -> None:
+    """Deliberately left as the PR has them: missing padding is refused, quoted-printable is never checked."""
     padded = _results(_eml_typed("application/pdf", "base64", _GOOD_B64[:-1]))
     assert [r.reason_id for r in _refusals(padded)] == ["decode_failed"]
     qp = _results(_eml_typed("application/pdf", "quoted-printable", b"=ZZ=4"))

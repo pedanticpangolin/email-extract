@@ -1809,6 +1809,9 @@ stop: after the two accessors, the typed labels, the two ledger components, the 
 ```declaration turn=BODY1-attachment-bytes
 module: emailextract/bodytext.py
 module: emailextract/walk.py
+module: tests/golden/eml_golden.json
+module: tests/ledger/label_ledger.json
+module: emailextract/walk.py
 module: emailextract/msgcontainer.py
 module: emailextract/versions.py
 module: tools/behavior_ledger.py
@@ -1834,5 +1837,6 @@ test: tests/test_attach_payloads.py::test_a_by_value_msg_attachment_tagged_multi
 test: tests/test_attach_payloads.py::test_control_characters_in_a_msg_mime_tag_or_content_id_inject_nothing
 test: tests/test_attach_payloads.py::test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged
 test: tests/test_attach_payloads.py::test_other_unknown_encodings_are_still_refused
+test: tests/test_attach_payloads.py::test_x_base64_is_decoded_as_base64
 stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released
 ```
