@@ -192,7 +192,7 @@ counts, so a collapse or block-newline rule would contradict them. The parser tr
 through this constant yet, so the behavior ledger keys nothing by it.
 """
 
-DECODE_CHAIN_VERSION: Final[str] = "2"
+DECODE_CHAIN_VERSION: Final[str] = "3"
 """Version of the decode chain (declared/used CTE and charset, fallback rules).
 
 Moves when the decode rules or their recorded fields change.
@@ -200,6 +200,10 @@ Moves when the decode rules or their recorded fields change.
 2: the charset ladder runs only over text parts (no Content-Type, or ``text/*``). Before, a binary
 part (pdf, png, an office zip) was given a ``used_charset``, an encoding source, a possible
 ``fallback_fired`` and a false ``body.decode_destroyed_bytes`` for content that was never text.
+
+3: a declared ``Content-Transfer-Encoding: x-base64`` (any case, any surrounding blanks) is decoded
+as ``base64``. Before, it was an unknown encoding: the raw text was kept as the decoded body and
+``fallback_fired`` was set. ``declared_cte`` still records the name as sent; ``used_cte`` is ``base64``.
 """
 
 FLAG_SCHEMA_VERSION: Final[str] = "1"

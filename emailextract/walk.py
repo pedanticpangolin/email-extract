@@ -980,6 +980,10 @@ def _decode_cte(
         cte: str | None = "7bit"
     else:
         cte = declared.strip().lower()
+    if cte == "x-base64":
+        # The legacy alias of base64 in wide use: the same alphabet. Decoded as base64, with the
+        # declared name kept verbatim in ``declared_cte``.
+        cte = "base64"
     if cte in ("7bit", "8bit", "binary"):
         if limit is not None and len(payload) > limit:
             return None, None, False, None

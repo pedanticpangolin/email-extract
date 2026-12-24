@@ -24,8 +24,7 @@ All notable changes to `email-extract`. The format follows
   Only the **transfer** decode makes a payload "not the file": a text attachment whose charset did not decode
   (declared `utf-8` over cp1252 bytes, an unknown charset name, bytes cp1252 leaves undefined) is returned
   with its exact bytes, as before. Not changed, on purpose: base64 with missing padding is still refused
-  `decode_failed`, quoted-printable damage is still not detected, and `x-base64` is still an unknown
-  transfer encoding (refused `decode_failed`). An empty `Content-Transfer-Encoding`, `7-bit`, `8-bit` and
+  `decode_failed` and quoted-printable damage is still not detected. An empty `Content-Transfer-Encoding`, `7-bit`, `8-bit` and
   their `;`-suffixed forms are returned as identity; the manifest's decode chain still records the fallback.
 
   Not detected, and still returned as a payload: a `.msg` stream shorter than its stated length, an `.eml`
@@ -42,6 +41,10 @@ All notable changes to `email-extract`. The format follows
   projected as `application/octet-stream`, so these messages' manifests change.
 * **Control characters in a `.msg` attachment's mime tag or Content-ID** are removed before they are written
   into the projected headers, so a CR or LF can no longer add headers or move into the payload.
+* **`x-base64` is decoded as base64** (`DECODE_CHAIN_VERSION` `2` -> `3`; owner-approved 2026-12-24). It was
+  an unknown transfer encoding: the raw text was kept and `fallback_fired` set. `declared_cte` still records
+  the name as sent. Every document store key moves with the version; `tests/golden/eml_golden.json` is
+  re-recorded and the `walk` and `decode_chain` ledger components gain their "3" lines.
 
 ## 0.2.0 (2026-10-16)
 
