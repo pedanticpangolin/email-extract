@@ -130,3 +130,14 @@ def test_a_part_the_walker_skipped_is_named_and_an_empty_one_is_not(monkeypatch)
     answer = body_views(raw)
     assert [view.part for view in answer.views] == ["1.1"]
     assert answer.unread_parts == ("1.2",)
+
+
+def test_parts_past_the_part_limit_are_named(monkeypatch) -> None:
+    from emailextract import bodytext, parse
+
+    raw = _message(("text/plain", "one"), ("text/plain", "two"), ("text/plain", "three"))
+    small = dataclasses.replace(parse.Limits.untrusted(), max_parts=2)
+    monkeypatch.setattr(bodytext, "_limits", lambda: small)
+    answer = body_views(raw)
+    assert "three" not in "".join(view.text for view in answer.views)
+    assert answer.unread_parts != ()

@@ -221,7 +221,7 @@ class BodyViews:
     views: tuple[BodyViewText, ...]
     reason_id: str | None = None
     #: Locators of body-view leaves whose text was not read (the walker skipped them for a cap),
-    #: so they are in no view.
+    #: so they are in no view; and of where the part or depth limit stopped the walk.
     unread_parts: tuple[str, ...] = ()
     email_parser_version: str = EMAIL_PARSER_VERSION
     decode_chain_version: str = DECODE_CHAIN_VERSION
@@ -552,8 +552,16 @@ def body_views(
     return BodyViews(
         views=tuple(views),
         reason_id=None if chosen is not None else REASON_NO_TEXT_PART,
+        # A part past the part or depth limit is not in ``parts`` at all: the walker's own
+        # entry for what it stopped at names it.
         unread_parts=tuple(
             part.path for part in leaves if part.decode_chain.used_charset is None
+        )
+        + tuple(
+            section.section
+            for section in result.unknown_sections
+            if section.value.reason_id
+            in (walk_module.CAP_REASON_DEPTH, walk_module.CAP_REASON_PART_COUNT)
         ),
     )
 
