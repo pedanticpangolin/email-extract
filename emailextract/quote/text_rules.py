@@ -76,8 +76,12 @@ from __future__ import annotations
 
 import bisect
 import codecs
+from array import array
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Callable, Final, Iterable
+from itertools import accumulate
+from typing import Callable, Final, Iterable, Iterator, Sequence
 
 from .. import text as text_stage
 from ..parse import Limits
@@ -176,6 +180,56 @@ GAP_I18N_REPLY_MARKER: Final[str] = "body.i18n_reply_marker"
 GAP_NO_BOUNDARY_FOUND: Final[str] = "body.no_boundary_found"
 GAP_INLINE_REPLY_INTERLEAVED: Final[str] = "body.inline_reply_interleaved"
 
+#: The most boundaries one message records per view family, and the most lines their spans
+#: may cover together. Every span lists its lines and their depths, so overlapping
+#: to-the-end spans grow with the square of the line count without these. A long real thread
+#: has a few hundred boundaries at most.
+MAX_BOUNDARIES: Final[int] = 5_000
+MAX_BOUNDARY_LINES: Final[int] = 2_000_000
+
+
+class Budget:
+    """What is left of the two boundary caps, shared by every view of one message."""
+
+    __slots__ = ("boundaries", "lines")
+
+    def __init__(self) -> None:
+        self.boundaries = MAX_BOUNDARIES
+        self.lines = MAX_BOUNDARY_LINES
+
+    def take(self, lines: int, dropped: dict[str, int]) -> bool:
+        """Claim one boundary covering ``lines`` lines, or count it in ``dropped``."""
+        if self.boundaries < 1:
+            reason = "part_count_cap"
+        elif lines > self.lines:
+            reason = "total_size_cap"
+        else:
+            self.boundaries -= 1
+            self.lines -= lines
+            return True
+        dropped[reason] = dropped.get(reason, 0) + 1
+        return False
+
+
+#: The budget the views of one message share. A context variable, so the scanners' own
+#: signatures carry no cap and a scan outside :func:`shared_budget` gets a fresh one.
+_BUDGET: Final[ContextVar["Budget | None"]] = ContextVar("quote_budget", default=None)
+
+
+@contextmanager
+def shared_budget() -> "Iterator[None]":
+    """One :class:`Budget` for every scan made inside the block."""
+    token = _BUDGET.set(Budget())
+    try:
+        yield
+    finally:
+        _BUDGET.reset(token)
+
+
+def current_budget() -> Budget:
+    return _BUDGET.get() or Budget()
+
+
 #: The ONE whitespace pair that separates two ``>`` characters of a prefix: SPACE and TAB.
 _PREFIX_SEPARATORS: Final[str] = " \t"
 
@@ -200,6 +254,68 @@ class Line:
     def blank(self) -> bool:
         """A line whose content is whitespace only (the blank line the window rule skips)."""
         return not self.text.strip()
+
+
+class LineTable:
+    """A view's lines, held as numbers and built into a :class:`Line` only when read.
+
+    A message of empty lines has one line per two bytes, and a stored ``Line`` object per
+    line costs about a hundred times the text it describes. This keeps four 32-bit integers
+    per line instead and reads each ``text`` out of the view's own string.
+    """
+
+    __slots__ = ("_text", "starts", "_content_ends", "_term_ends", "depths")
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self.starts = array("I")
+        self._content_ends = array("I")
+        self._term_ends = array("I")
+        self.depths = array("I")
+
+    def append(self, start: int, content_end: int, term_end: int, depth: int) -> None:
+        self.starts.append(start)
+        self._content_ends.append(content_end)
+        self._term_ends.append(term_end)
+        self.depths.append(depth)
+
+    def __len__(self) -> int:
+        return len(self.starts)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self[position] for position in range(len(self))[index])
+        start = self.starts[index]  # raises IndexError
+        if index < 0:
+            index += len(self.starts)
+        content_end = self._content_ends[index]
+        # The generated ``__init__`` of a frozen dataclass sets each field through
+        # ``object.__setattr__``; filling the dict at once is several times cheaper.
+        line = object.__new__(Line)
+        line.__dict__.update(
+            index=index,
+            start=start,
+            content_end=content_end,
+            term_end=self._term_ends[index],
+            text=self._text[start:content_end],
+            depth=self.depths[index],
+        )
+        return line
+
+    def __iter__(self) -> "Iterator[Line]":
+        return (self[position] for position in range(len(self)))
+
+    def empty(self, index: int) -> bool:
+        """Whether the line has no content, read without building it."""
+        return self.starts[index] == self._content_ends[index]
+
+    def filled(self) -> "Iterator[Line]":
+        """The lines that have content: the only ones a text rule can fire on."""
+        return (
+            self[position]
+            for position, (start, end) in enumerate(zip(self.starts, self._content_ends))
+            if start != end
+        )
 
 
 @dataclass(frozen=True)
@@ -236,7 +352,9 @@ class ScanResult:
     i18n_line: int | None = None
     interleaved: bool = False
     truncated: bool = False
-    lines: tuple[Line, ...] = field(default=())
+    lines: Sequence[Line] = field(default=())
+    #: ``(cap id, count)``: the boundaries the two caps did not admit.
+    dropped: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -248,7 +366,7 @@ class LineModel:
     the same number a test sees when it resets the counter itself.
     """
 
-    lines: tuple[Line, ...] = ()
+    lines: Sequence[Line] = ()
     steps: int = 0
     truncated: bool = False
 
@@ -383,33 +501,25 @@ def view_lines(
         return LineModel()
     budget = work_budget(len(part_text.text))
     before = WORK.count()
-    lines: list[Line] = []
+    lines = LineTable(part_text.text)
     truncated = False
-    for index, (start, content_end, term_end) in enumerate(iter_lines(payload, 0, len(payload))):
+    for start, content_end, term_end in iter_lines(payload, 0, len(payload)):
         WORK.add()
         char_start = reader(start)
-        text = part_text.text[char_start : reader(content_end)]
-        lines.append(
-            Line(
-                index=index,
-                start=char_start,
-                content_end=reader(content_end),
-                term_end=reader(term_end),
-                text=text,
-                depth=prefix_depth(text),
-            )
-        )
+        content_end_char = reader(content_end)
+        depth = prefix_depth(part_text.text[char_start:content_end_char])
+        lines.append(char_start, content_end_char, reader(term_end), depth)
         if WORK.count() - before > budget:
             truncated = True
             break
     steps = WORK.count() - before
-    return LineModel(lines=tuple(lines), steps=steps, truncated=truncated)
+    return LineModel(lines=lines, steps=steps, truncated=truncated)
 
 
 # --------------------------------------------------------------- the rule detectors
 
 
-def _covered_last(lines: tuple[Line, ...], limit: int) -> int:
+def _covered_last(lines: "LineTable", limit: int) -> int:
     """The last line index a span covers when it stops before ``limit`` (decision 34).
 
     ``limit`` is an **exclusive** line index; ``len(lines)`` means the span reaches the end of
@@ -425,7 +535,7 @@ def _covered_last(lines: tuple[Line, ...], limit: int) -> int:
     return last
 
 
-def _bounds(lines: tuple[Line, ...], first: int, last: int) -> tuple[int, int]:
+def _bounds(lines: "LineTable", first: int, last: int) -> tuple[int, int]:
     """The signed span convention (decision 34): ``first`` line's start .. ``last`` line's end.
 
     A span that reaches the **end of the part** includes the final line terminator (which is
@@ -438,63 +548,75 @@ def _bounds(lines: tuple[Line, ...], first: int, last: int) -> tuple[int, int]:
     return start, lines[last].content_end
 
 
-def _gt_runs(lines: tuple[Line, ...]) -> list[tuple[int, int]]:
+def _gt_runs(lines: "LineTable") -> list[tuple[int, int]]:
     """The maximal runs of consecutive lines with depth >= 1, as ``(first, last)`` pairs."""
     runs: list[tuple[int, int]] = []
     index = 0
+    depths = lines.depths
     while index < len(lines):
-        if lines[index].depth < 1:
+        if depths[index] < 1:
             index += 1
             continue
         last = index
-        while last + 1 < len(lines) and lines[last + 1].depth >= 1:
+        while last + 1 < len(lines) and depths[last + 1] >= 1:
             last += 1
         runs.append((index, last))
         index = last + 1
     return runs
 
 
-def _depths(lines: tuple[Line, ...], first: int, last: int) -> tuple[int, ...]:
-    return tuple(line.depth for line in lines[first : last + 1])
+def _depths(lines: "LineTable", first: int, last: int) -> tuple[int, ...]:
+    return tuple(lines.depths[first : last + 1])
 
 
-def _block_limit(lines: tuple[Line, ...], structural: set[int], last: int) -> int:
+def _next_after(ordered: list[int], index: int, default: int) -> int:
+    """The first member of the sorted list past ``index``, else ``default``."""
+    position = bisect.bisect_right(ordered, index)
+    return ordered[position] if position < len(ordered) else default
+
+
+def _block_limit(lines: "LineTable", stops: list[int], last: int) -> int:
     """The first line after an attribution's last line that ends its contiguous block.
 
     Decision 35: the first blank line, the start of another boundary of kind forward, signature
     or list_footer, or the end of the part.
     """
-    index = last + 1
-    while index < len(lines):
-        if lines[index].blank or index in structural:
-            return index
-        index += 1
-    return len(lines)
+    return _next_after(stops, last, len(lines))
 
 
-def _flat_limit(lines: tuple[Line, ...], barriers: set[int], first: int) -> int:
+def _flat_limit(lines: "LineTable", barriers: list[int], first: int) -> int:
     """The first boundary line after a flat block's first line, or the end of the part."""
-    later = [index for index in barriers if index > first]
-    return min(later) if later else len(lines)
+    return _next_after(barriers, first, len(lines))
 
 
-def _tail(lines: tuple[Line, ...], index: int) -> int:
+def _tail(lines: "LineTable", index: int) -> int:
     """The last line a span that runs from ``index`` to the end of the part covers (34)."""
     return _covered_last(lines, len(lines))
 
 
-def _absorbed(first: int, last: int, absorbing: list[tuple[int, int]]) -> bool:
+def _absorption_index(absorbing: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    """The extents sorted by first line, with a running maximum of their last lines."""
+    ordered = sorted(absorbing)
+    return (
+        [first for first, _last in ordered],
+        list(accumulate((last for _first, last in ordered), max)),
+    )
+
+
+def _absorbed(first: int, last: int, absorbing: tuple[list[int], list[int]]) -> bool:
     """Whether a ``>`` run lies inside an attribution's or a flat block's extent (36)."""
-    return any(first >= span_first and last <= span_last for span_first, span_last in absorbing)
+    firsts, reach = absorbing
+    position = bisect.bisect_right(firsts, first)
+    return position > 0 and reach[position - 1] >= last
 
 
-def _interleaved(lines: tuple[Line, ...], runs: tuple[tuple[int, int], ...]) -> bool:
+def _interleaved(lines: "LineTable", runs: tuple[tuple[int, int], ...]) -> bool:
     """``body.inline_reply_interleaved``: two or more ``>`` runs separated by real text."""
     return len(runs) >= 2 and _separated_by_text(lines, runs)
 
 
 def _i18n_gap_line(
-    lines: tuple[Line, ...], label_runs: list[tuple[int, int, str | None]]
+    lines: "LineTable", label_runs: list[tuple[int, int, str | None]]
 ) -> int | None:
     """The line a ``body.i18n_reply_marker`` block starts at, or ``None`` (decision 29)."""
     for first, last, language in label_runs:
@@ -533,7 +655,7 @@ def is_original_message_dashes(line: Line) -> bool:
     return line.text.rstrip() == ORIGINAL_MESSAGE_DASHES
 
 
-def _on_wrote_windows(lines: tuple[Line, ...]) -> list[tuple[int, int]]:
+def _on_wrote_windows(lines: "LineTable") -> list[tuple[int, int]]:
     """The English attributions, as ``(first, last)`` line pairs: single line or a 2-line window.
 
     Single-pass, anchored on the line start (``startswith("On ")``), never a regex over the
@@ -543,6 +665,9 @@ def _on_wrote_windows(lines: tuple[Line, ...]) -> list[tuple[int, int]]:
     windows: list[tuple[int, int]] = []
     index = 0
     while index < len(lines):
+        if lines.empty(index):
+            index += 1
+            continue
         line = lines[index]
         if line.text.startswith("On ") and not line.blank:
             if line.text.rstrip().endswith("wrote:"):
@@ -559,12 +684,12 @@ def _on_wrote_windows(lines: tuple[Line, ...]) -> list[tuple[int, int]]:
     return windows
 
 
-def _label_runs(lines: tuple[Line, ...]) -> list[tuple[int, int, str | None]]:
+def _label_runs(lines: "LineTable") -> list[tuple[int, int, str | None]]:
     """The maximal runs of >= 2 adjacent label lines, with the one language they belong to."""
     runs: list[tuple[int, int, str | None]] = []
     index = 0
     while index < len(lines):
-        if not i18n.label_shaped(lines[index].text):
+        if lines.empty(index) or not i18n.label_shaped(lines[index].text):
             index += 1
             continue
         last = index
@@ -577,10 +702,10 @@ def _label_runs(lines: tuple[Line, ...]) -> list[tuple[int, int, str | None]]:
     return runs
 
 
-def _list_footer_hits(lines: tuple[Line, ...]) -> list[tuple[int, str]]:
+def _list_footer_hits(lines: "LineTable") -> list[tuple[int, str]]:
     """The list-footer candidate lines with the rule each fired (detection only)."""
     hits: list[tuple[int, str]] = []
-    for line in lines:
+    for line in lines.filled():
         content = line.text.rstrip()
         if content.startswith("_"):
             if len(content) >= SIGNATURE_UNDERSCORE_RUN and set(content) == {"_"}:
@@ -591,7 +716,7 @@ def _list_footer_hits(lines: tuple[Line, ...]) -> list[tuple[int, str]]:
     return hits
 
 
-def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult:
+def scan_view(lines: "LineTable", *, truncated: bool = False) -> ScanResult:
     """Run every TEXT rule over the view's lines, once, in one pass order.
 
     The scan is a single walk over ``lines``: the prefix depth was measured when each line was
@@ -601,6 +726,7 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
     """
     if not lines:
         return ScanResult(truncated=truncated, lines=lines)
+    budget = current_budget()
 
     runs = _gt_runs(lines)
     windows = _on_wrote_windows(lines)
@@ -612,10 +738,10 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
     ]
     forward_lines = [
         (line.index, RULE_FORWARD_BANNER if is_forward_banner(line) else RULE_ORIGINAL_MESSAGE_DASHES)
-        for line in lines
+        for line in lines.filled()
         if is_forward_banner(line) or is_original_message_dashes(line)
     ]
-    signature_lines = [line.index for line in lines if line.text == DASH_DASH_SPACE]
+    signature_lines = [line.index for line in lines.filled() if line.text == DASH_DASH_SPACE]
     footer_hits = _list_footer_hits(lines)
 
     # A boundary of kind forward, signature or list_footer: an attribution's contiguous block
@@ -637,12 +763,24 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
     # ``(rule_id, kind, first, last)`` per hit, in the order the rules are stated; each span is
     # resolved against decision 34 and the list is sorted into document order below.
     found: list[tuple[str, str, int, int]] = []
+    # Every blank line is a stop, so this list is only built when an attribution needs it.
+    stops = (
+        sorted(
+            structural.union(
+                index for index in range(len(lines)) if lines.empty(index) or lines[index].blank
+            )
+        )
+        if windows
+        else []
+    )
+    barriers = sorted(flat_barriers)
+    banners = [index for index, _rule in forward_lines]
     found.extend(
         (
             RULE_ON_WROTE_EN,
             "quote",
             first,
-            _covered_last(lines, _block_limit(lines, structural, last)),
+            _covered_last(lines, _block_limit(lines, stops, last)),
         )
         for first, last in windows
     )
@@ -651,15 +789,13 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
             RULE_OUTLOOK_FLAT + str(language),
             "quote",
             first,
-            _covered_last(lines, _flat_limit(lines, flat_barriers, first)),
+            _covered_last(lines, _flat_limit(lines, barriers, first)),
         )
         for first, _last, language in flats
     )
     for index, rule_id in forward_lines:
-        later = [line_index for line_index, _rule in forward_lines if line_index > index]
-        found.append(
-            (rule_id, "forward", index, _covered_last(lines, min(later) if later else len(lines)))
-        )
+        limit = _next_after(banners, index, len(lines))
+        found.append((rule_id, "forward", index, _covered_last(lines, limit)))
     found.extend(
         (RULE_DASH_DASH_SPACE, "signature", index, _tail(lines, index))
         for index in signature_lines
@@ -676,14 +812,20 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
         for rule_id, _kind, first, last in found
         if rule_id == RULE_ON_WROTE_EN or rule_id.startswith(RULE_OUTLOOK_FLAT)
     ]
+    index = _absorption_index(absorbing)
     for first, last in runs:
-        if _absorbed(first, last, absorbing):
+        if _absorbed(first, last, index):
             continue
         found.append((RULE_GT_FAMILY, "quote", first, last))
 
+    # Document order first, so a cap keeps the earliest boundaries.
+    found.sort(key=lambda item: (*_bounds(lines, item[2], item[3]), item[0]))
     boundaries: list[Boundary] = []
+    dropped: dict[str, int] = {}
     for rule_id, kind, first, last in found:
         start, end = _bounds(lines, first, last)
+        if not budget.take(last - first + 1, dropped):
+            continue
         boundaries.append(
             Boundary(
                 rule_id=rule_id,
@@ -695,12 +837,10 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
             )
         )
 
-    boundaries.sort(key=lambda item: (item.start, item.end, item.rule_id))
-
     i18n_line = _i18n_gap_line(lines, label_runs)
 
-    has_prefix = any(line.depth >= 1 for line in lines)
-    no_boundary = not boundaries and not has_prefix and i18n_line is None
+    has_prefix = any(lines.depths)
+    no_boundary = not found and not has_prefix and i18n_line is None
 
     return ScanResult(
         boundaries=tuple(boundaries),
@@ -710,10 +850,11 @@ def scan_view(lines: tuple[Line, ...], *, truncated: bool = False) -> ScanResult
         interleaved=_interleaved(lines, runs),
         truncated=truncated,
         lines=lines,
+        dropped=tuple(dropped.items()),
     )
 
 
-def _separated_by_text(lines: tuple[Line, ...], runs: Iterable[tuple[int, int]]) -> bool:
+def _separated_by_text(lines: "LineTable", runs: Iterable[tuple[int, int]]) -> bool:
     """Whether two quote runs are separated by at least one non-blank level-0 line.
 
     This is the ``body.inline_reply_interleaved`` definition the turn states: after a quote run
@@ -724,7 +865,7 @@ def _separated_by_text(lines: tuple[Line, ...], runs: Iterable[tuple[int, int]])
     """
     pairs = list(runs)
     for (first_last, next_first) in zip(pairs, pairs[1:]):
-        between = lines[first_last[1] + 1 : next_first[0]]
-        if any(not line.blank for line in between):
+        between = range(first_last[1] + 1, next_first[0])
+        if any(not lines[index].blank for index in between):
             return True
     return False

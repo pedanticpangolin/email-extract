@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
+from .walk import decode_mail
 from .rfc2047 import charset_known
 
 __all__ = ["Parameter", "STRUCTURED_PARAMETERS", "parse_parameters"]
@@ -45,6 +46,8 @@ FALLBACK_REASONS: Final[tuple[str, ...]] = (
 )
 
 _CONTINUATION: Final[re.Pattern[bytes]] = re.compile(rb"([^*]+)\*(\d+)(\*)?")
+#: The longest continuation index read as written (a billion segments).
+_MAX_INDEX_DIGITS: Final[int] = 9
 _EXTENDED: Final[re.Pattern[bytes]] = re.compile(rb"([^*]+)\*")
 _HEX_PAIR: Final[re.Pattern[bytes]] = re.compile(rb"[0-9A-Fa-f]{2}")
 _ENCODED_WORD: Final[re.Pattern[bytes]] = re.compile(rb"=\?[^?\r\n]*\?[^?\r\n]*\?[^?\r\n]*\?=")
@@ -161,7 +164,10 @@ def _classify(name: bytes) -> tuple[bytes, int | None, bool]:
     """``(base, index | None, encoded)`` for a parameter name as written."""
     match = _CONTINUATION.fullmatch(name)
     if match is not None:
-        return match.group(1), int(match.group(2).decode("ascii")), match.group(3) is not None
+        digits = match.group(2).lstrip(b"0") or b"0"
+        # An index no real message needs is clamped, so ``int`` never meets its digit limit.
+        index = int(digits) if len(digits) <= _MAX_INDEX_DIGITS else 10**_MAX_INDEX_DIGITS
+        return match.group(1), index, match.group(3) is not None
     match = _EXTENDED.fullmatch(name)
     if match is not None:
         return match.group(1), None, True
@@ -186,7 +192,7 @@ def _ext_value(text: bytes) -> tuple[str, str, str | None]:
     if not charset_known(name):
         return decoded_bytes.decode("latin-1"), "undecodable", None
     try:
-        return decoded_bytes.decode(name, "strict"), "decoded", None
+        return decode_mail(decoded_bytes, name), "decoded", None
     except (UnicodeDecodeError, LookupError, ValueError):
         return decoded_bytes.decode("latin-1"), "undecodable", None
 
@@ -201,7 +207,9 @@ def _decode_group(base: bytes, segments: list[_Segment]) -> tuple[str, str, str 
         indexes = sorted(segment.index for segment in continuations)
         if len(indexes) != len(set(indexes)):
             return b"", "fallback", "duplicate_continuation_index"
-        if indexes != list(range(indexes[0], indexes[-1] + 1)):
+        # Compare the span with the count: both ends come from the message, so the range
+        # between them is never built.
+        if indexes[-1] - indexes[0] + 1 != len(indexes):
             return b"", "fallback", "missing_continuation_index"
         ordered = sorted(continuations, key=lambda segment: segment.index)
         charset = b""
@@ -225,7 +233,7 @@ def _decode_group(base: bytes, segments: list[_Segment]) -> tuple[str, str, str 
         if not charset_known(name):
             return combined.decode("latin-1"), "undecodable", None
         try:
-            return combined.decode(name, "strict"), "decoded", None
+            return decode_mail(combined, name), "decoded", None
         except (UnicodeDecodeError, LookupError, ValueError):
             return combined.decode("latin-1"), "undecodable", None
 

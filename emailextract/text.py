@@ -78,7 +78,7 @@ from types import MappingProxyType
 from typing import Final, Mapping
 
 from .versions import TEXTPART_VERSION
-from .walk import PartShape, WalkResult, _decode_cte, _split_params, iter_lines
+from .walk import PartShape, WalkResult, _decode_cte, _split_params, iter_lines, mail_codec
 
 __all__ = [
     "CHARSET_ALIASES",
@@ -236,8 +236,8 @@ def canonical_charset(charset: str) -> str | None:
     :func:`emailextract.rfc2047.canonical_charset` delegates here. An RFC 2231 section 5
     language suffix (``utf-8*en``) is not part of the charset and is stripped first. The
     closed :data:`CHARSET_ALIASES` table answers the spellings it names; anything else goes to
-    ``codecs.lookup`` exactly as before, so a name Python does not know is unknown here too
-    (``None``), and a name that is merely a spelling of a known codec still resolves. Never
+    :func:`emailextract.walk.mail_codec`, so a name Python does not know, or a codec that
+    is not a mail charset, is unknown (``None``), and a spelling of a mail charset resolves. Never
     raises: a NUL, a space, a quote or an absurd length is an unknown name, not an exception.
     """
     name = charset.split("*", 1)[0]
@@ -246,10 +246,7 @@ def canonical_charset(charset: str) -> str | None:
     aliased = CHARSET_ALIASES.get(name.lower())
     if aliased is not None:
         return aliased
-    try:
-        return codecs.lookup(name).name
-    except (LookupError, ValueError, TypeError):
-        return None
+    return mail_codec(name)
 
 
 def charset_known(charset: str) -> bool:

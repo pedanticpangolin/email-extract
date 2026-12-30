@@ -52,6 +52,7 @@ __all__ = [
     "PROJECTION_DROPPED_RULE",
     "PROJECTION_RULE_ID",
     "PROJECTION_WHITESPACE_RULE",
+    "html_caps",
     "project",
     "project_text",
 ]
@@ -73,6 +74,21 @@ PROJECTION_BLOCK_RULE: Final[str] = "noelementtext"
 PROJECTION_RULE_ID: Final[str] = "+".join(
     (PROJECTION_WHITESPACE_RULE, PROJECTION_DROPPED_RULE, PROJECTION_BLOCK_RULE)
 )
+
+
+#: The HTML tree's caps per unit of the caller's MIME caps. Real HTML mail nests far deeper,
+#: and holds far more elements, than any message nests parts: under ``Limits.untrusted()``
+#: these give 512 levels (the depth browsers themselves stop at) and 200,000 elements.
+HTML_DEPTH_PER_MIME_DEPTH: Final[int] = 32
+HTML_ELEMENTS_PER_PART: Final[int] = 200
+
+
+def html_caps(limits) -> tuple[int, int]:
+    """``(max_depth, max_elements)`` for the HTML tree under the caller's ``Limits``."""
+    return (
+        limits.max_depth * HTML_DEPTH_PER_MIME_DEPTH,
+        limits.max_parts * HTML_ELEMENTS_PER_PART,
+    )
 
 
 def project_text(data: str) -> str:

@@ -67,7 +67,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import quopri
+import re
 from dataclasses import dataclass, field
 from typing import Final, Mapping
 
@@ -97,11 +99,14 @@ __all__ = [
     "RawHeaderField",
     "Region",
     "UnknownSection",
+    "MAIL_CODECS",
     "WORK",
     "WalkResult",
     "WorkCounter",
+    "decode_mail",
     "header_fields_at",
     "leading_prelude",
+    "mail_codec",
     "walk",
 ]
 
@@ -188,6 +193,10 @@ CFB_CAP_REASONS: Final[tuple[str, ...]] = (
 #: line ending spans, so the streamed decode of a part *under* the cap equals the
 #: whole-buffer decode byte for byte, and a part *over* it never expands past the cap.
 DECODE_CHUNK: Final[int] = 8192
+
+#: One line terminator: ``CRLF``, a lone ``CR`` or a lone ``LF``. One search finds the next
+#: one, so a message that never uses one of the two bytes is not rescanned per line.
+_TERMINATOR: Final[re.Pattern[bytes]] = re.compile(rb"\r\n|\r|\n")
 
 #: The single hex digits, as one-byte ``bytes``: a quoted-printable ``=XX`` escape's second
 #: and third bytes, used to keep a decode chunk boundary out of an escape.
@@ -422,6 +431,79 @@ def walk(container: Container, *, limits: parse.Limits | None = None) -> WalkRes
     )
 
 
+# ----------------------------------------------------------------- the charsets
+
+# A charset label comes from the sender. Python's codec registry holds more than character
+# sets: ``punycode`` decodes in quadratic time, ``raw_unicode_escape``/``unicode_escape`` can
+# yield lone surrogates, and others are not text encodings at all. Only the character sets
+# listed here are decoded; every other label is treated exactly like an unknown one (the
+# recorded fallback ladder, so the bytes are still read and nothing is dropped). ``utf-7`` is
+# a real (legacy) mail charset and stays, but a decode that yields a lone surrogate is
+# refused: such text cannot be written as UTF-8.
+
+_NAMES: Final[tuple[str, ...]] = (
+    "ascii", "utf-8", "utf-8-sig", "utf-7",
+    "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be",
+    *(f"iso8859-{n}" for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16)),
+    *(f"cp{n}" for n in range(1250, 1259)),
+    *(
+        f"cp{n}"
+        for n in (
+            "037", 273, 424, 437, 500, 720, 737, 775, 850, 852, 855, 856, 857, 858, 860, 861,
+            862, 863, 864, 865, 866, 869, 874, 875, 932, 949, 950, 1006, 1026, 1125, 1140,
+        )
+    ),
+    "koi8-r", "koi8-u", "koi8-t", "kz1048", "ptcp154", "tis-620", "hp-roman8",
+    "mac-arabic", "mac-croatian", "mac-cyrillic", "mac-farsi", "mac-greek", "mac-iceland",
+    "mac-latin2", "mac-roman", "mac-romanian", "mac-turkish",
+    "big5", "big5hkscs", "gb2312", "gbk", "gb18030", "hz", "johab",
+    "euc-jp", "euc-jis-2004", "euc-jisx0213", "euc-kr",
+    "shift-jis", "shift-jis-2004", "shift-jisx0213",
+    "iso2022-jp", "iso2022-jp-1", "iso2022-jp-2", "iso2022-jp-2004", "iso2022-jp-3",
+    "iso2022-jp-ext", "iso2022-kr",
+)
+
+
+def _canonical_names() -> frozenset[str]:
+    found: set[str] = set()
+    for name in _NAMES:
+        try:
+            found.add(codecs.lookup(name).name)
+        except LookupError:  # a codec this interpreter does not ship
+            continue
+    return frozenset(found)
+
+
+#: The canonical codec names a message's charset label may resolve to.
+MAIL_CODECS: Final[frozenset[str]] = _canonical_names()
+
+_SURROGATE: Final[re.Pattern[str]] = re.compile("[\ud800-\udfff]")
+
+
+def mail_codec(label: str) -> str | None:
+    """The canonical codec name for ``label``, or ``None`` when it is not a mail charset."""
+    try:
+        name = codecs.lookup(label).name
+    except (LookupError, ValueError, TypeError):
+        return None
+    return name if name in MAIL_CODECS else None
+
+
+def decode_mail(data: bytes, label: str) -> str:
+    """``data`` decoded strictly under ``label``.
+
+    Raises ``LookupError`` for a label that is not a mail charset and ``UnicodeDecodeError`` /
+    ``ValueError`` for bytes that do not decode, or decode to a lone surrogate.
+    """
+    codec = mail_codec(label)
+    if codec is None:
+        raise LookupError(f"not a mail charset: {label[:80]!r}")
+    text = data.decode(codec, "strict")
+    if codec == "utf-7" and _SURROGATE.search(text):
+        raise ValueError("utf-7 decoded to a lone surrogate")
+    return text
+
+
 # --------------------------------------------------------------------- lines
 
 
@@ -456,22 +538,13 @@ def _iter_lines(raw: bytes, start: int, end: int):
     position = start
     while position < end:
         WORK.add()
-        newline = raw.find(b"\n", position, end)
-        carriage = raw.find(b"\r", position, end)
-        if newline == -1 and carriage == -1:
+        match = _TERMINATOR.search(raw, position, end)
+        if match is None:
             yield position, end, end
             return
-        if newline == -1:
-            cut = carriage
-        elif carriage == -1:
-            cut = newline
-        else:
-            cut = min(newline, carriage)
-        if cut < end - 1 and raw[cut] == 13 and raw[cut + 1] == 10:
-            yield position, cut, cut + 2
-        else:
-            yield position, cut, cut + 1
-        position = cut + 2 if (cut < end - 1 and raw[cut : cut + 2] == b"\r\n") else cut + 1
+        cut, after = match.span()
+        yield position, cut, after
+        position = after
 
 
 def iter_lines(raw: bytes, start: int, end: int):
@@ -903,13 +976,18 @@ def _segment(
     ``body.boundary_disagreement`` (the declared grammar is not what the bytes
     say) and the tail runs to the end of the body; nothing is guessed.
     """
-    lines = list(_iter_lines(raw, body.offset, body.end))
     delimiters: list[RawSpan] = []
     kinds: list[str] = []
-    for index, (line_start, content_end, term_end) in enumerate(lines):
-        content = raw[line_start:content_end]
-        if not content.startswith(b"--" + boundary):
+    marker = b"--" + boundary
+    # One line is held at a time, plus the one before it: a list of every line costs far more
+    # memory than the body itself.
+    previous: tuple[int, int, int] | None = None
+    for line in _iter_lines(raw, body.offset, body.end):
+        line_start, content_end, term_end = line
+        before, previous = previous, line
+        if not raw.startswith(marker, line_start, content_end):
             continue
+        content = raw[line_start:content_end]
         rest = content[2 + len(boundary) :]
         if rest == b"" or rest.strip(b" \t") == b"":
             kind = "open"
@@ -918,8 +996,8 @@ def _segment(
         else:
             continue
         region_start = line_start
-        if index > 0:
-            prev_start, prev_content_end, prev_term_end = lines[index - 1]
+        if before is not None:
+            _prev_start, prev_content_end, prev_term_end = before
             if prev_term_end == line_start and prev_content_end < prev_term_end:
                 region_start = prev_content_end
         if delimiters and region_start < delimiters[-1].end:
@@ -1107,7 +1185,7 @@ def _charset_ladder(
     fallback_fired = False
     if declared_charset:
         try:
-            body.decode(declared_charset, "strict")
+            decode_mail(body, declared_charset)
             return declared_charset, EncodingSource.DECLARED_CHARSET, False, None
         except (LookupError, UnicodeDecodeError, ValueError):
             # ValueError: a name the codec registry refuses outright (a NUL in it)

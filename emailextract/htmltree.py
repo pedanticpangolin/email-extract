@@ -43,7 +43,9 @@ Caps and the closed reason ids
 ------------------------------
 
 A cap hit is a **recorded truncated state**, never an exception and never unbounded
-recursion (the walk is a loop over a Python stack). The turn prompt names "the existing
+recursion (the walk is a loop over a Python stack). The cap bounds the **element tree**, not
+the text: past it no further element is recorded, and the text is still projected, so a cap
+never removes anything a reader would see. The turn prompt names "the existing
 ``large.cap_*`` family"; **no such family exists in this repo**. The closed reason table
 (``emailextract/model.py`` :data:`REASON_TABLE`) offers ``skipped`` reasons
 ``size_cap``/``total_size_cap``/``depth_cap``/``part_count_cap``/``header_bytes_cap`` and
@@ -95,6 +97,9 @@ VOID_ELEMENTS: Final[frozenset[str]] = frozenset(
         "wbr",
     }
 )
+
+#: The dropped subtrees still dropped past a cap: the two whose content is raw text.
+_RAW_TEXT_DROPS: Final[frozenset[str]] = frozenset({"style", "script"})
 
 #: The closed implied-end table: a **start** tag whose arrival ends an open element.
 #:
@@ -250,10 +255,6 @@ class HtmlTree:
     unclosed_ordinals: tuple[int, ...]
 
 
-class _Truncated(Exception):
-    """Internal: the cap was hit; unwinds ``feed`` without escaping the module."""
-
-
 class _Node:
     """The mutable build-time element; :class:`Element` is the frozen record."""
 
@@ -323,6 +324,11 @@ class _TreeBuilder(HTMLParser):
         self._misnested: list[int] = []
         self._duplicates: list[tuple[int, str]] = []
         self._unclosed: list[int] = []
+        #: How many stack elements carry each tag, so a stray end tag costs O(1).
+        self._open: dict[str, int] = {}
+        #: After a cap: open tags that are no longer recorded, counted by name.
+        self._flat: dict[str, int] = {}
+        self._flat_skip = 0
 
     # ------------------------------------------------------------------ the parser
 
@@ -333,12 +339,18 @@ class _TreeBuilder(HTMLParser):
         self._start(tag, attrs, self_closing=True)
 
     def handle_endtag(self, tag: str) -> None:
-        if self._truncation is not None:
+        if self._flat.get(tag):
+            self._flat[tag] -= 1
+            if tag in _RAW_TEXT_DROPS:
+                self._flat_skip -= 1
+            return
+        if not self._open.get(tag):
+            self._stray.append(tag)
             return
         for index in range(len(self._stack) - 1, 0, -1):
             if self._stack[index].tag == tag:
                 while len(self._stack) > index:
-                    node = self._stack.pop()
+                    node = self._pop()
                     if not node.closed:
                         if node.tag != tag:
                             # an element the end tag closed on the way is mis-nested:
@@ -346,10 +358,9 @@ class _TreeBuilder(HTMLParser):
                             self._misnested.append(node.ordinal)
                         self._close(node)
                 return
-        self._stray.append(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._truncation is not None or self._skip:
+        if self._skip or self._flat_skip:
             return
         projected = self._text_filter(data)
         if projected:
@@ -361,6 +372,7 @@ class _TreeBuilder(HTMLParser):
 
     def _start(self, tag: str, attrs, *, self_closing: bool) -> None:
         if self._truncation is not None:
+            self._start_unrecorded(tag, self_closing=self_closing)
             return
         duplicates, pairs = self._attributes(attrs)
         self._apply_implied_end(tag)
@@ -369,12 +381,14 @@ class _TreeBuilder(HTMLParser):
             self._truncation = Truncation(
                 REASON_DEPTH_CAP, self._max_depth, len(self._nodes)
             )
-            raise _Truncated
+            self._start_unrecorded(tag, self_closing=self_closing)
+            return
         if len(self._nodes) >= self._max_elements:
             self._truncation = Truncation(
                 REASON_ELEMENT_COUNT_CAP, self._max_elements, len(self._nodes)
             )
-            raise _Truncated
+            self._start_unrecorded(tag, self_closing=self_closing)
+            return
         node = _Node(
             tag,
             pairs,
@@ -392,8 +406,26 @@ class _TreeBuilder(HTMLParser):
             node.closed = True
             return
         self._stack.append(node)
+        self._open[tag] = self._open.get(tag, 0) + 1
         if node.drops:
             self._skip += 1
+
+    def _start_unrecorded(self, tag: str, *, self_closing: bool) -> None:
+        """A start tag past a cap: no element is recorded, and its text is still projected.
+
+        Only ``style``/``script`` content is still dropped. An unrecorded ``head`` is not:
+        keeping its text is the safe side of a structure that is no longer tracked.
+        """
+        if self_closing or tag in VOID_ELEMENTS:
+            return
+        self._flat[tag] = self._flat.get(tag, 0) + 1
+        if tag in _RAW_TEXT_DROPS:
+            self._flat_skip += 1
+
+    def _pop(self) -> "_Node":
+        node = self._stack.pop()
+        self._open[node.tag] -= 1
+        return node
 
     def _attributes(self, attrs) -> tuple[list[str], tuple[tuple[str, str], ...]]:
         """First-wins attribute pairs (names lowercased by the parser, values verbatim)."""
@@ -416,7 +448,7 @@ class _TreeBuilder(HTMLParser):
         if not closes:
             return
         while len(self._stack) > 1 and self._stack[-1].tag in closes:
-            self._close(self._stack.pop())
+            self._close(self._pop())
 
     def _close(self, node: _Node) -> None:
         node.end = self._length
@@ -427,7 +459,7 @@ class _TreeBuilder(HTMLParser):
     def finalize(self) -> None:
         """Close the walk: every element still open is recorded ``unclosed``, not closed."""
         while len(self._stack) > 1:
-            node = self._stack.pop()
+            node = self._pop()
             if not node.closed:
                 node.end = self._length
                 node.unclosed = True
@@ -489,8 +521,8 @@ def build_tree(
 
     All four keywords are required: the caps are caller parameters with **no defaults**
     (decision 9), and the projection policy belongs to the caller (``htmltext``) so this
-    module is the tree and nothing else. It never raises on any input: a cap hit unwinds
-    to a recorded :class:`Truncation`, and the walk is a loop over a Python stack.
+    module is the tree and nothing else. It never raises on any input: a cap hit stops
+    element recording with a recorded :class:`Truncation`, and the walk is a loop over a Python stack.
     """
     if not isinstance(text, str):
         raise TypeError(f"build_tree expects decoded text (str), got {type(text).__name__}")
@@ -500,10 +532,7 @@ def build_tree(
         drop_subtrees=drop_subtrees,
         text_filter=text_filter,
     )
-    try:
-        builder.feed(text)
-    except _Truncated:
-        pass
+    builder.feed(text)
     builder.close()
     builder.finalize()
     return builder.html_tree()

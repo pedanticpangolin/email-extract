@@ -201,7 +201,10 @@ EXPECTED: dict[str, dict[str, object]] = {
     "single_long_line": {"caps": {"size_cap"}},
     "gt_lines": {"caps": set()},
     "on_wrote_near_misses": {"caps": set()},
-    "sibling_blockquotes": {"caps": set(), "truncation": htmltree.REASON_ELEMENT_COUNT_CAP},
+    "sibling_blockquotes": {
+        "caps": {htmltree.REASON_ELEMENT_COUNT_CAP},
+        "truncation": htmltree.REASON_ELEMENT_COUNT_CAP,
+    },
 }
 
 

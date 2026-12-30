@@ -84,7 +84,8 @@ from __future__ import annotations
 import bisect
 import codecs
 from dataclasses import dataclass
-from typing import Final, Iterable
+from itertools import accumulate
+from typing import Final, Iterable, Sequence
 
 from .. import htmltext
 from ..walk import WorkCounter, iter_lines
@@ -182,6 +183,8 @@ class DomScan:
     has_prefix: bool = False
     lines: tuple[text_rules.Line, ...] = ()
     steps: int = 0
+    #: ``(cap id, count)``: the boundaries the two caps did not admit.
+    dropped: tuple[tuple[str, int], ...] = ()
 
 
 # ------------------------------------------------------------------ the line model
@@ -214,7 +217,7 @@ def _code_point_reader(payload: bytes):
     return read
 
 
-def projection_lines(text: str) -> tuple[text_rules.Line, ...]:
+def projection_lines(text: str) -> "text_rules.LineTable":
     """The projection's physical lines, with code-point offsets and their ``>`` depths.
 
     The same one line model the plain view uses, over the projection's UTF-8 bytes; the
@@ -222,26 +225,17 @@ def projection_lines(text: str) -> tuple[text_rules.Line, ...]:
     projection's code points. Work is counted on :data:`WORK`, one step per line.
     """
     payload = text.encode("utf-8")
+    lines = text_rules.LineTable(text)
     if not payload:
-        return ()
+        return lines
     reader = _code_point_reader(payload)
-    lines: list[text_rules.Line] = []
-    for index, (start, content_end, term_end) in enumerate(iter_lines(payload, 0, len(payload))):
+    for start, content_end, term_end in iter_lines(payload, 0, len(payload)):
         WORK.add()
         char_start = reader(start)
         content_end_char = reader(content_end)
-        content = text[char_start:content_end_char]
-        lines.append(
-            text_rules.Line(
-                index=index,
-                start=char_start,
-                content_end=content_end_char,
-                term_end=reader(term_end),
-                text=content,
-                depth=text_rules.prefix_depth(content),
-            )
-        )
-    return tuple(lines)
+        depth = text_rules.prefix_depth(text[char_start:content_end_char])
+        lines.append(char_start, content_end_char, reader(term_end), depth)
+    return lines
 
 
 # ------------------------------------------------------------------ element reading
@@ -261,7 +255,7 @@ def _tokens(attributes: dict[str, str]) -> tuple[str, ...]:
     return tuple(attributes.get("class", "").split())
 
 
-def _line_of(starts: tuple[int, ...], position: int) -> int:
+def _line_of(starts: Sequence[int], position: int) -> int:
     """The index of the line containing ``position`` (the last line past the end)."""
     if not starts:
         return 0
@@ -270,24 +264,24 @@ def _line_of(starts: tuple[int, ...], position: int) -> int:
 
 
 def _lines_in_span(
-    lines: tuple[text_rules.Line, ...], starts: tuple[int, ...], start: int, end: int
-) -> tuple[int, ...]:
+    lines: "text_rules.LineTable", starts: tuple[int, ...], start: int, end: int
+) -> range:
     """The projection line indices a span ``[start, end)`` covers.
 
     A zero-length span covers no line (the element projects nothing), so its
     ``prefix_depth`` is empty rather than a depth for a line the span does not reach.
     """
     if not lines or end <= start:
-        return ()
+        return range(0)
     first = _line_of(starts, start)
     last = _line_of(starts, end - 1)
     if last < first:
         last = first
-    return tuple(range(first, last + 1))
+    return range(first, last + 1)  # lazy: the budget decides what is built
 
 
-def _depths(lines: tuple[text_rules.Line, ...], indices: Iterable[int]) -> tuple[int, ...]:
-    return tuple(lines[index].depth for index in indices)
+def _depths(lines: "text_rules.LineTable", indices: Iterable[int]) -> tuple[int, ...]:
+    return tuple(lines.depths[index] for index in indices)
 
 
 # ------------------------------------------------------------------ rule detection
@@ -349,7 +343,7 @@ def vendor_family_gap(attributes: dict[str, str], tokens: tuple[str, ...]) -> bo
 
 
 def _dom_span(
-    lines: tuple[text_rules.Line, ...], starts: tuple[int, ...], start: int, end: int
+    lines: "text_rules.LineTable", starts: tuple[int, ...], start: int, end: int
 ) -> tuple[int, int]:
     """The DOM boundary's span: the element extent ``[start, end)`` **exactly** (decision 40 as
     amended in 1.7b).
@@ -374,7 +368,7 @@ def _next_sibling_ordinals(elements) -> dict[int, int]:
     return following
 
 
-def _parent_extent_end(elements, by_ordinal, element, projection_length: int) -> int:
+def _parent_extent_end(top_end, by_ordinal, element, projection_length: int) -> int:
     """The end of the marker's parent's projected extent (decision 41's end, amended in 1.7b).
 
     An **element** parent's own projected extent when there is one; otherwise the marker is a
@@ -386,16 +380,11 @@ def _parent_extent_end(elements, by_ordinal, element, projection_length: int) ->
     if parent is not None and parent in by_ordinal:
         parent_element = by_ordinal[parent]
         return parent_element.projected_offset + parent_element.projected_length
-    ends = [
-        item.projected_offset + item.projected_length
-        for item in elements
-        if item.parent_ordinal is None
-    ]
-    return max(ends) if ends else projection_length
+    return projection_length if top_end is None else top_end
 
 
 def _appendonsend_span(
-    elements, by_ordinal, next_sibling, projection_length: int, element
+    top_end, by_ordinal, next_sibling, projection_length: int, element
 ) -> tuple[int, int]:
     """The ``appendonsend`` span: from the marker's first following element sibling to the end.
 
@@ -410,7 +399,7 @@ def _appendonsend_span(
         return element.projected_offset, element.projected_offset + element.projected_length
     follower = by_ordinal[sibling]
     return follower.projected_offset, _parent_extent_end(
-        elements, by_ordinal, element, projection_length
+        top_end, by_ordinal, element, projection_length
     )
 
 
@@ -425,6 +414,14 @@ def _candidates(
     found: list[tuple[str, str, int, int, int]] = []
     fired = False
     vendor_gap = False
+    top_end = max(
+        (
+            item.projected_offset + item.projected_length
+            for item in elements
+            if item.parent_ordinal is None
+        ),
+        default=None,
+    )
     for element in elements:
         WORK.add()
         attributes = _attributes(element)
@@ -441,7 +438,7 @@ def _candidates(
         kind = "quote"
         if rule == RULE_OUTLOOK_APPENDONSEND:
             start, end = _appendonsend_span(
-                elements, by_ordinal, next_sibling, projection_length, element
+                top_end, by_ordinal, next_sibling, projection_length, element
             )
         elif rule == RULE_THUNDERBIRD_MOZ_CITE_PREFIX:
             sibling = next_sibling.get(element.ordinal)
@@ -458,16 +455,17 @@ def _candidates(
     return found, fired, vendor_gap
 
 
-def _gt_runs(lines: tuple[text_rules.Line, ...]) -> list[tuple[int, int]]:
+def _gt_runs(lines: "text_rules.LineTable") -> list[tuple[int, int]]:
     """The maximal runs of consecutive lines with depth >= 1, as ``(first, last)`` pairs."""
     runs: list[tuple[int, int]] = []
     index = 0
+    depths = lines.depths
     while index < len(lines):
-        if lines[index].depth < 1:
+        if depths[index] < 1:
             index += 1
             continue
         last = index
-        while last + 1 < len(lines) and lines[last + 1].depth >= 1:
+        while last + 1 < len(lines) and depths[last + 1] >= 1:
             last += 1
         runs.append((index, last))
         index = last + 1
@@ -486,9 +484,14 @@ def _contains(stack: list[tuple[int, int]], start: int, end: int) -> bool:
     return bool(stack) and stack[-1][1] >= end
 
 
-def _gt_absorbed(spans: list[tuple[int, int]], start: int, end: int) -> bool:
-    """Whether a ``>` run lies inside an accepted quote boundary's span (one quote, one ordinal)."""
-    return any(first <= start and last >= end for first, last in spans)
+def _gt_absorbed(spans: tuple[list[int], list[int]], start: int, end: int) -> bool:
+    """Whether a ``>`` run lies inside an accepted quote boundary's span (one quote, one ordinal).
+
+    ``spans`` is the accepted spans' sorted starts and the running maximum of their ends.
+    """
+    starts, reach = spans
+    position = bisect.bisect_right(starts, start)
+    return position > 0 and reach[position - 1] >= end
 
 
 def scan_projection(projection: htmltext.HtmlProjection) -> DomScan:
@@ -500,25 +503,52 @@ def scan_projection(projection: htmltext.HtmlProjection) -> DomScan:
     lines no accepted boundary covers, the boundaries are sorted into document order and
     the absence answers are decided.
     """
+    budget = text_rules.current_budget()
     before = WORK.count()
     elements = projection.tree.elements
     by_ordinal = {element.ordinal: element for element in elements}
     next_sibling = _next_sibling_ordinals(elements)
     lines = projection_lines(projection.text)
-    starts = tuple(line.start for line in lines)
+    starts = lines.starts
 
     candidates, fired, vendor_gap = _candidates(
         elements, by_ordinal, next_sibling, len(projection.text)
     )
     candidates.sort(key=lambda item: (item[2], -item[3], item[0]))
 
-    boundaries: list[text_rules.Boundary] = []
+    # Cheap rows first; the per-line tuples are built only for what the budget admits.
+    found: list[tuple[int, int, str, str, int, int]] = []  # start, end, rule, kind, lines
     stack: list[tuple[int, int]] = []
+    quote_spans: list[tuple[int, int]] = []
     for rule_id, kind, start, end, _ordinal in candidates:
         start, end = _dom_span(lines, starts, start, end)
         if kind == "quote" and _contains(stack, start, end):
             continue
         indices = _lines_in_span(lines, starts, start, end)
+        found.append(
+            (start, end, rule_id, kind, indices[0] if indices else 0, len(indices))
+        )
+        if kind == "quote":
+            stack.append((start, end))
+            quote_spans.append((start, end))
+
+    quote_spans.sort()
+    span_starts = [start for start, _end in quote_spans]
+    reach = list(accumulate((end for _start, end in quote_spans), max))
+    for first, last in _gt_runs(lines):
+        run_start = lines[first].start
+        run_end = lines[last].term_end if last == len(lines) - 1 else lines[last].content_end
+        if _gt_absorbed((span_starts, reach), run_start, run_end):
+            continue  # inside an accepted quote boundary: one quote, one ordinal
+        found.append((run_start, run_end, RULE_GT_FAMILY, "quote", first, last - first + 1))
+
+    found.sort(key=lambda item: (item[0], item[1], item[2]))
+    boundaries: list[text_rules.Boundary] = []
+    dropped: dict[str, int] = {}
+    for start, end, rule_id, kind, first, count in found:
+        if not budget.take(count, dropped):
+            continue
+        indices = tuple(range(first, first + count))
         boundaries.append(
             text_rules.Boundary(
                 rule_id=rule_id,
@@ -529,28 +559,6 @@ def scan_projection(projection: htmltext.HtmlProjection) -> DomScan:
                 prefix_depth=_depths(lines, indices),
             )
         )
-        if kind == "quote":
-            stack.append((start, end))
-
-    quote_spans = [(item.start, item.end) for item in boundaries if item.kind == "quote"]
-    for first, last in _gt_runs(lines):
-        run_start = lines[first].start
-        run_end = lines[last].term_end if last == len(lines) - 1 else lines[last].content_end
-        if _gt_absorbed(quote_spans, run_start, run_end):
-            continue
-        indices = tuple(range(first, last + 1))
-        boundaries.append(
-            text_rules.Boundary(
-                rule_id=RULE_GT_FAMILY,
-                kind="quote",
-                start=run_start,
-                end=run_end,
-                lines=indices,
-                prefix_depth=_depths(lines, indices),
-            )
-        )
-
-    boundaries.sort(key=lambda item: (item.start, item.end, item.rule_id))
 
     has_prefix = any(line.depth >= 1 for line in lines)
     max_depth = max((line.depth for line in lines), default=0)
@@ -573,4 +581,5 @@ def scan_projection(projection: htmltext.HtmlProjection) -> DomScan:
         has_prefix=has_prefix,
         lines=lines,
         steps=WORK.count() - before,
+        dropped=tuple(dropped.items()),
     )

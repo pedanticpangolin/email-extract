@@ -57,7 +57,7 @@ reaches the sector is the truth).
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Sequence
 
 __all__ = [
@@ -357,6 +357,10 @@ class CfbFile:
     accounting: tuple[tuple[str, int], ...]
     unaccounted: int
     work: Work
+    #: The root's mini stream, built once at open.
+    mini_bytes: bytes = field(default=b"", repr=False)
+    #: ``{entry index: sectors}`` of the streams that share a sector with an earlier one.
+    cross_linked: "dict[int, int]" = field(default_factory=dict)
 
     @property
     def version(self) -> int:
@@ -666,12 +670,15 @@ def chain_sectors(
     *,
     bound: "int | None" = None,
     work: "Work | None" = None,
+    claimed: "set[int] | None" = None,
 ) -> ChainWalk:
     """Walk one sector chain and report a closed fault.
 
     ``OK`` ends at ``ENDOFCHAIN``/``FREESECT``; a sector already visited is ``CYCLE``; a
     sector the file does not hold is ``OUT_OF_RANGE`` (and is not reported as a member of
-    the chain, because it is not a sector of the file); the step bound
+    the chain, because it is not a sector of the file). ``claimed`` holds the sectors
+    other streams already own: entering one is ``CYCLE`` too (a cross-linked chain), so no
+    two streams share a sector and the walk stops at the first shared one. The step bound
     ``4 * sector_count + 16`` (E2's declared bound) catches a runaway a visited set cannot
     (a chain that never repeats but never ends).
     """
@@ -685,7 +692,7 @@ def chain_sectors(
         if current in (ENDOFCHAIN, FREESECT):
             return ChainWalk(tuple(sectors), FAULT_OK)
         work.tick(1)
-        if current in seen:
+        if current in seen or (claimed is not None and current in claimed):
             return ChainWalk(tuple(sectors), FAULT_CYCLE)
         if current >= sector_count:
             return ChainWalk(tuple(sectors), FAULT_OUT_OF_RANGE)
@@ -853,6 +860,58 @@ def _has_loop(walk: DirectoryWalk) -> bool:
     return any(_LOOP_FLAG in entry.faults for entry in walk.entries)
 
 
+class _Entries(tuple):
+    """The directory entries, with the path indexes a repeated lookup needs (built once)."""
+
+    _by_path: "dict | None" = None
+    _by_parent: "dict | None" = None
+
+    @property
+    def by_path(self) -> "dict[tuple[str, ...], CfbEntry]":
+        if self._by_path is not None:
+            return self._by_path
+        index: "dict[tuple[str, ...], CfbEntry]" = {}
+        for entry in self:
+            if entry.path and entry.path != "<root>":
+                index.setdefault(_path_key(entry.path), entry)
+        self._by_path = index
+        return index
+
+    @property
+    def by_parent(self) -> "dict[tuple[str, ...], list[CfbEntry]]":
+        if self._by_parent is not None:
+            return self._by_parent
+        index: "dict[tuple[str, ...], list[CfbEntry]]" = {}
+        for entry in self:
+            if entry.path and entry.path != "<root>":
+                index.setdefault(_path_key(entry.path)[:-1], []).append(entry)
+        self._by_parent = index
+        return index
+
+
+def _path_key(path: str) -> "tuple[str, ...]":
+    return tuple(segment.upper() for segment in path.split("/") if segment)
+
+
+def child_entries(entries: Sequence[CfbEntry], parent: str) -> "list[CfbEntry]":
+    """The immediate children of ``parent``, in directory order."""
+    if not isinstance(entries, _Entries):
+        entries = _Entries(entries)
+    return entries.by_parent.get(_path_key(parent), [])
+
+
+def subtree_entries(entries: Sequence[CfbEntry], storage: str) -> "list[CfbEntry]":
+    """Every entry under ``storage``, at any depth."""
+    found: "list[CfbEntry]" = []
+    pending = [storage]
+    while pending:
+        for entry in child_entries(entries, pending.pop()):
+            found.append(entry)
+            if not entry.is_stream:
+                pending.append(entry.path)
+    return found
+
+
 def lookup_entry(entries: Sequence[CfbEntry], path: str) -> "CfbEntry | None":
     """An entry by posix path, case-insensitively ([MS-CFB] 2.6.4 comparator).
 
@@ -863,6 +922,8 @@ def lookup_entry(entries: Sequence[CfbEntry], path: str) -> "CfbEntry | None":
     if not path:
         return None
     wanted = [segment.upper() for segment in path.strip("/").split("/") if segment]
+    if isinstance(entries, _Entries):
+        return entries.by_path.get(tuple(wanted))
     for entry in entries:
         if not entry.path or entry.path == "<root>":
             continue
@@ -900,6 +961,7 @@ def _chain_and_bytes(
     mini: bool,
     body_sectors: int,
     work: Work,
+    claimed: "set[int] | None" = None,
 ) -> "tuple[tuple[int, ...], bytes, str]":
     """One stream's chain and its available bytes, with a closed fault.
 
@@ -910,13 +972,13 @@ def _chain_and_bytes(
         work.tick(1)
         return (), b"", FAULT_OK
     if mini:
-        walk = chain_sectors(minifat, start, mini_sector_count, work=work)
+        walk = chain_sectors(minifat, start, mini_sector_count, work=work, claimed=claimed)
         parts = bytearray()
         for index in walk.sectors:
             parts += mini_bytes[index * MINI_SECTOR_BYTES : (index + 1) * MINI_SECTOR_BYTES]
         payload = bytes(parts)
     else:
-        walk = chain_sectors(fat, start, body_sectors, work=work)
+        walk = chain_sectors(fat, start, body_sectors, work=work, claimed=claimed)
         parts = bytearray()
         for index in walk.sectors:
             parts += _sector_bytes(data, header.sector_size, index)
@@ -936,15 +998,24 @@ def _stream_results(
     entries: Sequence[CfbEntry],
     body_sectors: int,
     work: Work,
-) -> tuple[StreamResult, ...]:
-    """Every live stream's chain walk, the root's mini stream included."""
+) -> "tuple[tuple[StreamResult, ...], bytes, dict[int, int]]":
+    """Every live stream's chain walk, the root's mini stream included.
+
+    Also returns that mini stream (built once) and ``{entry index: sectors kept}`` for each
+    cross-linked stream: one whose chain runs into a sector another stream already owns.
+    Sharing is what would let a small file project to hundreds of megabytes.
+    """
     root = entries[0] if entries else None
     mini_bytes = b""
     mini_sector_count = 0
     results: list[StreamResult] = []
+    owned: "set[int]" = set()
+    owned_mini: "set[int]" = set()
+    cross_linked: "dict[int, int]" = {}
     if root is not None and root.size and root.start not in (ENDOFCHAIN, FREESECT):
         mini_bytes, root_walk = _root_mini_bytes(data, header, fat, root, body_sectors, work)
         mini_sector_count = (root.size + MINI_SECTOR_BYTES - 1) // MINI_SECTOR_BYTES
+        owned.update(root_walk.sectors)
         results.append(
             StreamResult(
                 path="<root>",
@@ -962,6 +1033,7 @@ def _stream_results(
         if not entry.is_stream or not entry.path:
             continue
         mini = 0 < entry.size < header.mini_cutoff
+        claimed = owned_mini if mini else owned
         sectors, payload, fault = _chain_and_bytes(
             data,
             header,
@@ -974,7 +1046,14 @@ def _stream_results(
             mini,
             body_sectors,
             work,
+            claimed,
         )
+        if fault == FAULT_CYCLE:
+            table = minifat if mini else fat
+            following = table[sectors[-1]] if sectors and sectors[-1] < len(table) else entry.start
+            if following in claimed:
+                cross_linked[entry.index] = len(sectors)
+        claimed.update(sectors)
         results.append(
             StreamResult(
                 path=entry.path,
@@ -986,7 +1065,7 @@ def _stream_results(
                 fault=fault,
             )
         )
-    return tuple(results)
+    return tuple(results), mini_bytes, cross_linked
 
 
 def read_stream(cfb: CfbFile, target: "str | CfbEntry") -> "tuple[bytes, str]":
@@ -1015,7 +1094,8 @@ def read_stream(cfb: CfbFile, target: "str | CfbEntry") -> "tuple[bytes, str]":
             FAULT_SHORT_CHAIN if len(payload) < entry.size else FAULT_OK
         )
         return payload[: entry.size], fault
-    mini_bytes, _ = _root_mini_bytes(cfb.data, cfb.header, cfb.fat, cfb.root, cfb.body_sectors, cfb.work)
+    if entry.index in cfb.cross_linked:
+        return b"", FAULT_CYCLE
     mini_sector_count = (cfb.root.size + MINI_SECTOR_BYTES - 1) // MINI_SECTOR_BYTES
     mini = 0 < entry.size < cfb.header.mini_cutoff
     _sectors, payload, fault = _chain_and_bytes(
@@ -1023,7 +1103,7 @@ def read_stream(cfb: CfbFile, target: "str | CfbEntry") -> "tuple[bytes, str]":
         cfb.header,
         cfb.fat,
         cfb.minifat,
-        mini_bytes,
+        cfb.mini_bytes,
         mini_sector_count,
         entry.start,
         entry.size,
@@ -1151,14 +1231,16 @@ def open_cfb(
         return directory
     if _has_loop(directory):
         return CfbRefusal(CFB_DIRECTORY_LOOP, "a directory link re-enters its own child tree")
-    entries = directory.entries
+    entries = _Entries(directory.entries)
     if require_properties and lookup_entry(entries, PROPERTIES_STREAM) is None:
         return CfbRefusal(
             NOT_A_MESSAGE,
             f"CFB container without a top-level {PROPERTIES_STREAM!r} stream",
         )
 
-    streams = _stream_results(data, header, fat, minifat, entries, body_sectors, work)
+    streams, mini_bytes, cross_linked = _stream_results(
+        data, header, fat, minifat, entries, body_sectors, work
+    )
     faults = tuple(
         (stream.path, stream.fault, FAULT_REASON_IDS[stream.fault])
         for stream in streams
@@ -1182,6 +1264,8 @@ def open_cfb(
         accounting=(),
         unaccounted=0,
         work=work,
+        mini_bytes=mini_bytes,
+        cross_linked=cross_linked,
     )
     accounting, unaccounted = classify_sectors(cfb)
     return replace(cfb, accounting=accounting, unaccounted=unaccounted)

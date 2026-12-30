@@ -36,6 +36,7 @@ swallowed stage bug fails loudly there instead of hiding.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Final, Mapping
 
@@ -43,6 +44,7 @@ from . import versions
 from .attach import attachments as attachment_stage
 from .container import Container, span_lookup as _span_lookup_of, stream_ref_of
 from .headers import header_region
+from .htmltext import html_caps
 from .ids import NOT_BUILT_IN_PHASE1, RawSpan, SPAN_NOT_RESOLVABLE, sha256_hex, walk_key
 from .mediatype import effective_media_type_in
 from .model import (
@@ -323,7 +325,23 @@ def _document_status(result: WalkResult) -> StatusOutcome:
     return StatusOutcome(status=Status.PARSED)
 
 
+#: A code point that cannot be written as UTF-8.
+_SURROGATE: Final[re.Pattern[str]] = re.compile("[\ud800-\udfff]")
+
+
 def selected_body_text(
+    raw: bytes, result: WalkResult, *, limits: Limits
+) -> tuple[BodyView, str | None, str]:
+    """:func:`_chosen_body_text`, with any lone surrogate replaced by U+FFFD.
+
+    The decoders refuse them already; this holds whatever a projection does, so the text
+    handed out and the text digested can always be written as UTF-8.
+    """
+    view, locator, text = _chosen_body_text(raw, result, limits=limits)
+    return view, locator, _SURROGATE.sub("\ufffd", text)
+
+
+def _chosen_body_text(
     raw: bytes, result: WalkResult, *, limits: Limits
 ) -> tuple[BodyView, str | None, str]:
     """D14's body view, the part it chose and that part's decoded text.
@@ -343,10 +361,11 @@ def selected_body_text(
         if is_body_view(part, by_path) and _reads_as_text(part)
     ]
     plain_text = display_text(raw, result)
+    html_depth, html_elements = html_caps(limits)
     html_text = {
         part.path: projection.text
         for part, projection in quote_resolve.html_views(
-            raw, result, max_depth=limits.max_depth, max_elements=limits.max_parts
+            raw, result, max_depth=html_depth, max_elements=html_elements
         )
     }
     selected = {
@@ -395,6 +414,17 @@ def _content_fingerprint(
     )
 
 
+def _part_status(
+    result: WalkResult, locator: str, capped: set[str], faulted: set[str]
+) -> StatusOutcome:
+    """One part's status: its cap, else a failed attachment derivation, else ``parsed``."""
+    if locator in capped:
+        return StatusOutcome(status=Status.SKIPPED, reason=_cap_reason(result, locator))
+    if locator in faulted:
+        return StatusOutcome(status=Status.FAILED, reason="extractor_error")
+    return StatusOutcome(status=Status.PARSED)
+
+
 def _part_records(
     result: WalkResult,
     attachments: Mapping[str, Any],
@@ -425,6 +455,7 @@ def _part_records(
         for section in result.unknown_sections
         if section.value.reason_id in CAP_REASONS
     }
+    faulted = {path for path, item in attachments.items() if item.faulted}
     records: list[PartRecord] = []
     for part in result.parts:
         media = _media(part, by_path)
@@ -450,11 +481,7 @@ def _part_records(
             classification = Classification.UNKNOWN
             hint = DecorativeHint()
             verdicts = None
-        status = (
-            StatusOutcome(status=Status.SKIPPED, reason=_cap_reason(result, part.path))
-            if part.path in capped
-            else StatusOutcome(status=Status.PARSED)
-        )
+        status = _part_status(result, part.path, capped, faulted)
         size_bytes = part.body_span.length
         sha256 = part.body_sha256
         stream_ref = None
@@ -565,11 +592,12 @@ def _compose(container: Container, *, limits: Limits) -> EmailDocument:
     value_codec = getattr(container, "value_codec", "latin-1")
     cap_observation = getattr(container, "cap_observation", None)
     status_override = getattr(container, "status_outcome", None)
+    html_depth, html_elements = html_caps(limits)
     attach = attachment_stage(
         raw,
         result,
-        max_depth=limits.max_depth,
-        max_elements=limits.max_parts,
+        max_depth=html_depth,
+        max_elements=html_elements,
         limits=limits,
     )
     facts = {item.part.path: item for item in attach.facts}
@@ -587,8 +615,13 @@ def _compose(container: Container, *, limits: Limits) -> EmailDocument:
             )
         ]
     views = quote_resolve.all_views(
-        raw, result, max_depth=limits.max_depth, max_elements=limits.max_parts
+        raw, result, max_depth=html_depth, max_elements=html_elements
     )
+    # The HTML tree's and the quote stage's own caps: what they left out is recorded.
+    caps = caps + [
+        CapRecord(cap_id=cap_id, cap_value_bytes=value, declared_size_bytes=count)
+        for cap_id, value, count in quote_resolve.cap_hits(views)
+    ]
     boundaries: list[QuoteBoundary] = [
         boundary for record in views for boundary in record.boundaries
     ]
