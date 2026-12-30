@@ -6,6 +6,8 @@ handed the text back: ``model.py``'s contract says "no body text is stored", and
 (the docextract hub) can therefore neither search a letter's body nor read an attached
 invoice. This module exposes what is already computed, twice, without changing a record:
 
+* :func:`body_views` -- **every** body view's text, for a caller that searches (HTML views keep
+  element boundaries there, and only there);
 * :func:`body_text` -- the **same body view D14 digests** (HTML if present, else plain),
   its decoded text, a line-by-line segment table with a locator each, a truncation flag and
   the stamps. A message with no text body view returns an empty record with
@@ -66,15 +68,18 @@ from . import attach as attach_stage
 from . import ingest as ingest_module
 from . import parse
 from . import walk as walk_module
-from .assemble import selected_body_text
+from .assemble import _SURROGATE, choose_body_part, selected_body_text
 from .container import EmlContainer, span_lookup
+from .htmlspaced import spaced_text
 from .htmltext import html_caps
 from .mediatype import effective_media_type_in
 from .msgcontainer import AttachmentFact
 from .model import BodyView, DecorativeHintState, HitLocation, Span, TriState
+from .selection import display_text, is_body_view
 from .versions import (
     ATTACHMENT_ACCESSOR_VERSION,
     BODY_TEXT_VERSION,
+    BODY_VIEWS_VERSION,
     DECODE_CHAIN_VERSION,
     EMAIL_PARSER_VERSION,
     HTMLTEXT_VERSION,
@@ -85,13 +90,17 @@ __all__ = [
     "AttachmentPayload",
     "AttachmentRefusal",
     "BODY_TEXT_VERSION",
+    "BODY_VIEWS_VERSION",
     "BodyRefusal",
     "BodyText",
+    "BodyViewText",
+    "BodyViews",
     "DEFAULT_MAX_BYTES",
     "DEFAULT_MAX_CHARS",
     "DEFAULT_MAX_COUNT",
     "MAX_CHARS_CEILING",
     "body_text",
+    "body_views",
     "iter_attachment_payloads",
     "safe_filename",
 ]
@@ -186,6 +195,37 @@ class BodyText:
     decode_chain_version: str = DECODE_CHAIN_VERSION
     htmltext_version: str = HTMLTEXT_VERSION
     body_text_version: str = BODY_TEXT_VERSION
+
+
+@dataclass(frozen=True)
+class BodyViewText:
+    """One body view's text, for searching. ``part`` is the walker's locator.
+
+    ``media_type`` is the effective media type (``text/plain``, ``text/html``,
+    ``text/calendar``, ...). ``segments`` is the line table over **this** ``text``; a
+    ``text/html`` view's text is not the projection ``body_text`` returns.
+    """
+
+    part: str
+    media_type: str
+    selected: bool
+    text: str
+    segments: tuple[tuple[int, int, HitLocation], ...] = ()
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class BodyViews:
+    """Every body view of one message, in part order (:func:`body_views`)."""
+
+    views: tuple[BodyViewText, ...]
+    reason_id: str | None = None
+    #: Locators of body-view leaves whose text was not read (the walker skipped them for a cap),
+    #: so they are in no view; and of where the part or depth limit stopped the walk.
+    unread_parts: tuple[str, ...] = ()
+    email_parser_version: str = EMAIL_PARSER_VERSION
+    decode_chain_version: str = DECODE_CHAIN_VERSION
+    body_views_version: str = BODY_VIEWS_VERSION
 
 
 @dataclass(frozen=True)
@@ -400,6 +440,15 @@ def _segments(
 # ------------------------------------------------------------------------- the accessor
 
 
+def _check_max_chars(max_chars: object) -> None:
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise ValueError(f"max_chars must be an int, got {max_chars!r}")
+    if not 1 <= max_chars <= MAX_CHARS_CEILING:
+        raise ValueError(
+            f"max_chars must be in 1..{MAX_CHARS_CEILING}, got {max_chars}"
+        )
+
+
 def body_text(
     source: object, *, max_chars: int = DEFAULT_MAX_CHARS
 ) -> BodyText | BodyRefusal:
@@ -414,12 +463,7 @@ def body_text(
     skipped for a size cap is not in ``text`` and the document records that on its own
     ``part.gaps``/``status`` -- this accessor adds no reason for it.
     """
-    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
-        raise ValueError(f"max_chars must be an int, got {max_chars!r}")
-    if not 1 <= max_chars <= MAX_CHARS_CEILING:
-        raise ValueError(
-            f"max_chars must be in 1..{MAX_CHARS_CEILING}, got {max_chars}"
-        )
+    _check_max_chars(max_chars)
     limits = _limits()
     opened = _open(source, limits)
     if isinstance(opened, BodyRefusal):
@@ -442,6 +486,83 @@ def body_text(
         truncated=truncated,
         char_count=len(kept),
         reason_id=None if locator is not None else REASON_NO_TEXT_PART,
+    )
+
+
+def body_views(
+    source: object, *, max_chars: int = DEFAULT_MAX_CHARS
+) -> BodyViews | BodyRefusal:
+    """Every body view of the message, for a caller that searches the text.
+
+    ``source`` and ``max_chars`` are :func:`body_text`'s; ``max_chars`` cuts **each** view.
+    A body view is a ``text/*`` leaf that is not marked as an attachment (the walker's own
+    rule), so the plain-text copy beside an HTML part, a second body part and a calendar part
+    are all here, in part order. ``selected`` marks the one part :func:`body_text` returns.
+
+    A ``text/html`` view's text **keeps element boundaries** (:mod:`emailextract.htmlspaced`),
+    so it is **not** :func:`body_text`'s text and not what the digest is taken over: its
+    segments index this record's own text. Every other view's text is its decoded text.
+
+    Nothing is stored. A message with no text body view has no views and
+    ``reason_id="body.no_text_part"``.
+    """
+    _check_max_chars(max_chars)
+    limits = _limits()
+    opened = _open(source, limits)
+    if isinstance(opened, BodyRefusal):
+        return opened
+    raw, container = opened
+    try:
+        result = walk_module.walk(container, limits=limits)
+        by_path = {part.path: part for part in result.parts}
+        containers = {part.parent_path for part in result.parts}
+        leaves = [
+            part
+            for part in result.parts
+            if part.path not in containers and is_body_view(part, by_path)
+        ]
+        parts = [part for part in leaves if part.decode_chain.used_charset is not None]
+        chosen = choose_body_part(raw, result, parts)
+        decoded = display_text(raw, result)
+        html_depth, html_elements = html_caps(limits)
+        views = []
+        for part in parts:
+            media = effective_media_type_in(part, by_path) or "text/plain"
+            text = decoded.get(part.path, "")
+            if media == "text/html":
+                text = spaced_text(text, max_depth=html_depth, max_elements=html_elements)
+            text = _SURROGATE.sub("\ufffd", text)
+            kept = text[:max_chars]
+            view = "html" if media == "text/html" else "plain"
+            views.append(
+                BodyViewText(
+                    part=part.path,
+                    media_type=media,
+                    selected=chosen is not None and part.path == chosen.path,
+                    text=kept,
+                    segments=_segments(kept, part=part.path, view=view),
+                    truncated=len(text) > max_chars,
+                )
+            )
+    except Exception:  # noqa: BLE001 - a stage must never raise on input *content*
+        return BodyRefusal(
+            reason_id=REASON_EXTRACTOR_ERROR,
+            detail="the walker or the body stages raised on this message's content",
+        )
+    return BodyViews(
+        views=tuple(views),
+        reason_id=None if chosen is not None else REASON_NO_TEXT_PART,
+        # A part past the part or depth limit is not in ``parts`` at all: the walker's own
+        # entry for what it stopped at names it.
+        unread_parts=tuple(
+            part.path for part in leaves if part.decode_chain.used_charset is None
+        )
+        + tuple(
+            section.section
+            for section in result.unknown_sections
+            if section.value.reason_id
+            in (walk_module.CAP_REASON_DEPTH, walk_module.CAP_REASON_PART_COUNT)
+        ),
     )
 
 

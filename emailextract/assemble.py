@@ -329,6 +329,22 @@ def _document_status(result: WalkResult) -> StatusOutcome:
 _SURROGATE: Final[re.Pattern[str]] = re.compile("[\ud800-\udfff]")
 
 
+def choose_body_part(
+    raw: bytes, result: WalkResult, views: list[PartShape]
+) -> PartShape | None:
+    """D14's one part among the text body ``views``: HTML if present, else plain; within that
+    media type the selected part, else the first in part order. ``None`` when there is neither."""
+    by_path = {part.path: part for part in result.parts}
+    selected = {
+        row[0] for row in selection_rows(raw, result) if row[1] == Selection.SELECTED.value
+    }
+    for media in ("text/html", "text/plain"):
+        candidates = [part for part in views if _media(part, by_path) == media]
+        if candidates:
+            return next((part for part in candidates if part.path in selected), candidates[0])
+    return None
+
+
 def selected_body_text(
     raw: bytes, result: WalkResult, *, limits: Limits
 ) -> tuple[BodyView, str | None, str]:
@@ -368,25 +384,9 @@ def _chosen_body_text(
             raw, result, max_depth=html_depth, max_elements=html_elements
         )
     }
-    selected = {
-        row[0] for row in selection_rows(raw, result) if row[1] == Selection.SELECTED.value
-    }
-
-    def choose(candidates: list[PartShape]) -> PartShape | None:
-        if not candidates:
-            return None
-        for part in candidates:
-            if part.path in selected:
-                return part
-        return candidates[0]
-
-    html_views = [part for part in views if _media(part, by_path) == "text/html"]
-    if html_views:
-        chosen = choose(html_views)
-        assert chosen is not None
+    chosen = choose_body_part(raw, result, views)
+    if chosen is not None and _media(chosen, by_path) == "text/html":
         return BodyView.HTML, chosen.path, html_text.get(chosen.path, "")
-    plain_views = [part for part in views if _media(part, by_path) == "text/plain"]
-    chosen = choose(plain_views)
     if chosen is None:
         return BodyView.PLAIN, None, ""
     return BodyView.PLAIN, chosen.path, plain_text.get(chosen.path, "")

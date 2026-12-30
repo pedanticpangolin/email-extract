@@ -41,6 +41,7 @@ EXPECTED_LIBRARY = {
     "container.py",
     "dates.py",
     "headers.py",
+    "htmlspaced.py",
     "htmltext.py",
     "htmltree.py",
     "ids.py",

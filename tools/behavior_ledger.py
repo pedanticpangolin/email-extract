@@ -92,6 +92,7 @@ COMPONENTS = (
     "body_text",
     "attachment_payloads",
     "attachment_payloads_msg",
+    "body_views",
 )
 
 #: Which constant a component's version string is built from -- what to bump.
@@ -105,6 +106,7 @@ VERSION_CONSTANTS = {
     "body_text": "BODY_TEXT_VERSION",
     "attachment_payloads": "ATTACHMENT_ACCESSOR_VERSION",
     "attachment_payloads_msg": "ATTACHMENT_ACCESSOR_VERSION",
+    "body_views": "BODY_VIEWS_VERSION",
 }
 
 #: The components whose fingerprint is over the corpus. ``contracts`` is over the
@@ -118,6 +120,7 @@ CORPUS_DEPENDENT = (
     "body_text",
     "attachment_payloads",
     "attachment_payloads_msg",
+    "body_views",
 )
 
 #: The components that read the committed ``.msg`` fixtures and never an ``.eml`` one, so a
@@ -459,6 +462,7 @@ def version_strings() -> dict[str, str]:
         "body_text": versions.BODY_TEXT_VERSION,
         "attachment_payloads": versions.ATTACHMENT_ACCESSOR_VERSION,
         "attachment_payloads_msg": versions.ATTACHMENT_ACCESSOR_VERSION,
+        "body_views": versions.BODY_VIEWS_VERSION,
     }
 
 
@@ -537,6 +541,7 @@ def _walk_pieces(name: str, payload: bytes) -> dict[str, Any]:
         "walk": encode(result),
         "decode_chain": [encode(part.decode_chain) for part in result.parts],
         "body_text": _body_text_shape(payload),
+        "body_views": _body_views_shape(payload),
         "attachment_payloads": _attachment_payloads_shape(payload),
     }
 
@@ -563,6 +568,28 @@ def _body_text_shape(payload: bytes) -> Any:
         "segments": [
             [start, end, locator.part, locator.view, locator.span.start, locator.span.end, locator.unit]
             for start, end, locator in record.segments
+        ],
+    }
+
+
+def _body_views_shape(payload: bytes) -> Any:
+    """``body_views``'s answer: per view its part, media type, selected mark, text and lines."""
+    record = bodytext.body_views(payload)
+    if isinstance(record, bodytext.BodyRefusal):
+        return {"refused": record.reason_id}
+    return {
+        "reason_id": record.reason_id,
+        "unread_parts": list(record.unread_parts),
+        "views": [
+            [
+                view.part,
+                view.media_type,
+                view.selected,
+                view.truncated,
+                view.text,
+                [[start, end, where.view, where.unit] for start, end, where in view.segments],
+            ]
+            for view in record.views
         ],
     }
 

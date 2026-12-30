@@ -32,6 +32,8 @@ EXPECTED_FROZEN = {
     # Turn BODY1: the two on-demand accessor constants (behavior-ledger keys, not stamps).
     "BODY_TEXT_VERSION",
     "ATTACHMENT_ACCESSOR_VERSION",
+    # The every-view body accessor (a behavior-ledger key, not a stamp).
+    "BODY_VIEWS_VERSION",
 }
 
 CONSTANT_NAME = re.compile(r"\b[A-Z][A-Z0-9]*_VERSION\b")
