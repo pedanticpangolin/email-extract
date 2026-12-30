@@ -24,6 +24,9 @@ The policies, each with its own named test:
    ``skipped(extractor_error)``. The run **continues** in every case.
 4. **Re-ingest is a no-op.** Unchanged bytes give the same document key, so the store
    writes nothing the second time: the row says ``hit``.
+   A path that is not a regular file (a FIFO, a device, a link to one) is
+   ``skipped(file_unreadable)`` and never read; so is a name holding ``\\`` or bytes
+   that are not UTF-8, whose row holds it percent-escaped.
 5. **A path is never identity.** The same bytes under two paths are **one document and
    two manifest rows**: no path enters a cache key or the document, and path
    provenance lives only in this manifest.
@@ -39,6 +42,7 @@ directory-listing orders, and it is itself a stored, codec-encoded record.
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Final
@@ -92,6 +96,7 @@ SKIP_REASONS: Final[tuple[str, ...]] = (
 Listing = Callable[[Path], "list[str]"]
 
 _MANIFESTS: Final[str] = "manifests"
+_READ_CHUNK: Final[int] = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -114,7 +119,7 @@ class ManifestRow:
             raise ValueError("manifest_row.path must be a non-empty str")
         if self.path.startswith("/") or "\\" in self.path:
             raise ValueError(
-                f"manifest_row.path must be a POSIX-normalised relative path, got {self.path!r}"
+                "manifest_row.path must be a POSIX-normalised relative path"
             )
         if self.outcome not in OUTCOMES:
             raise ValueError(f"manifest_row.outcome must be one of {OUTCOMES}, got {self.outcome!r}")
@@ -208,10 +213,14 @@ def _scan(root: Path) -> list[tuple[str, bool]]:
         with os.scandir(current) as entries:
             for entry in entries:
                 path = Path(entry.path)
-                if entry.is_symlink() and entry.is_dir():
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:  # a symlink loop: listed as a file, so its row says unreadable
+                    is_dir = False
+                if entry.is_symlink() and is_dir:
                     found.append((_relative(root, path), True))
                     continue
-                if entry.is_dir():
+                if is_dir:
                     pending.append(path)
                     continue
                 found.append((_relative(root, path), False))
@@ -226,22 +235,73 @@ def _entries(root: Path, listing: Listing | None) -> list[tuple[str, bool]]:
         found = _scan(root)
     else:
         found = [(_relative(root.parent, root), False)]
-    return sorted(found, key=lambda item: item[0].encode("utf-8"))
+    # A name that is not UTF-8 carries surrogates, so the sort cannot use a strict encode.
+    return sorted(
+        found,
+        key=lambda item: (
+            _manifest_path(item[0]).encode("utf-8"),
+            item[0].encode("utf-8", "surrogatepass"),
+        ),
+    )
+
+
+def _manifest_path(relative: str) -> str:
+    """``relative`` as a row can hold it: ``\\`` and undecodable bytes percent-escaped."""
+
+    def escaped(character: str) -> str:
+        code = ord(character)
+        if character == "\\":
+            return "%5C"
+        if 0xDC80 <= code <= 0xDCFF:  # one byte of a name that is not UTF-8
+            return f"%{code - 0xDC00:02X}"
+        if 0xD800 <= code <= 0xDFFF:  # an unpaired UTF-16 unit (Windows)
+            return f"%u{code:04X}"
+        return character
+
+    return "".join(map(escaped, relative))
+
+
+def _read_regular(path: Path, cap: int) -> bytes | None:
+    """At most ``cap + 1`` bytes of a regular file, or ``None`` for anything else.
+
+    Opened without blocking and checked on the open descriptor, so a FIFO cannot hang the
+    run and a file swapped for a device after the ``stat`` is not read.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = cap + 1
+        while remaining > 0 and (chunk := stream.read(min(remaining, _READ_CHUNK))):
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _row_for(root: Path, relative: str, store: Collection[DocumentArtifact], *, limits: Limits) -> ManifestRow:
     """One file's manifest row: read it, assemble it, store it (or record why not)."""
     path = root / relative
+    name = _manifest_path(relative)
+
+    def skipped(reason_id: str) -> ManifestRow:
+        return ManifestRow(path=name, container_hash="", outcome=SKIPPED, reason_id=reason_id)
+
+    if name != relative:
+        return skipped(FILE_UNREADABLE)  # a name a row cannot hold as it is
     try:
-        size = path.stat().st_size
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return skipped(FILE_UNREADABLE)
+        if info.st_size > limits.max_input_bytes:
+            return skipped(FILE_OVER_CAP)
+        raw = _read_regular(path, limits.max_input_bytes)
     except OSError:
-        return ManifestRow(path=relative, container_hash="", outcome=SKIPPED, reason_id=FILE_UNREADABLE)
-    if size > limits.max_input_bytes:
-        return ManifestRow(path=relative, container_hash="", outcome=SKIPPED, reason_id=FILE_OVER_CAP)
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return ManifestRow(path=relative, container_hash="", outcome=SKIPPED, reason_id=FILE_UNREADABLE)
+        return skipped(FILE_UNREADABLE)
+    if raw is None:
+        return skipped(FILE_UNREADABLE)
+    if len(raw) > limits.max_input_bytes:  # longer than its stated size
+        return skipped(FILE_OVER_CAP)
     try:
         decision = parse.parse(raw, limits=limits)
         if decision.error is not None:
@@ -292,7 +352,12 @@ def ingest_path(
         raise TypeError(f"limits must be a Limits, got {limits!r}")
     root = Path(path_or_dir)
     rows = [
-        ManifestRow(path=relative, container_hash="", outcome=SKIPPED, reason_id=SYMLINKED_DIRECTORY)
+        ManifestRow(
+            path=_manifest_path(relative),
+            container_hash="",
+            outcome=SKIPPED,
+            reason_id=SYMLINKED_DIRECTORY,
+        )
         if symlinked_directory
         else _row_for(root, relative, store, limits=limits)
         for relative, symlinked_directory in _entries(root, listing)

@@ -1,17 +1,23 @@
 """Hostile and awkward inputs: one test per fix (``docs/input-robustness-fixes.md``).
 
-Every input is synthetic and built here. No test reads a clock.
+Every input is synthetic and built here. One test reads a clock, with a bound far from both
+sides: the boundary search's cost is in C and no counter sees it.
 """
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
+import sys
+import time
 import tracemalloc
+from pathlib import Path
 
 import pytest
 
 import emailextract as ee
-from emailextract import cfb, ingest, msgcontainer
+from emailextract import attach, cfb, ingest, msgcontainer
 from emailextract.container import EmlContainer
 from emailextract.msgcontainer import MsgContainer
 from emailextract.parse import Limits
@@ -323,3 +329,260 @@ def test_unterminated_transport_headers_keep_the_body(name, payload, expected) -
     document = ee.assemble(MsgContainer(data), limits=LIMITS)
     assert document.status.status.value == "parsed"
     assert [h.name for h in document.headers] == ["Subject"]
+
+
+# ------------------------------------------------------ 8: one attachment's failure is its own
+
+
+def two_attachments() -> bytes:
+    part = (
+        b"--B\r\nContent-Type: application/pdf\r\n"
+        b"Content-Disposition: attachment; filename=%s\r\n\r\ndata\r\n"
+    )
+    body = b"--B\r\n\r\nhello\r\n" + part % b"bad.pdf" + part % b"good.pdf" + b"--B--\r\n"
+    return msg(b"Content-Type: multipart/mixed; boundary=B", body=body)
+
+
+@pytest.mark.parametrize("step", ["_filename", "_magic_verdict", "_occurrence"])
+def test_a_failing_attachment_does_not_fail_the_message_or_its_neighbours(
+    step, monkeypatch
+) -> None:
+    real = getattr(attach, step)
+    calls = []
+
+    def failing(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:  # the first attachment only
+            raise ValueError("boom")
+        return real(*args, **kwargs)
+
+    data = two_attachments()
+    monkeypatch.setattr(attach, step, failing)
+    document = doc(data)
+    assert document.status.status.value == "parsed"
+    assert [(p.status.status.value, p.status.reason) for p in document.parts if p.role == "attachment"] == [
+        ("failed", "extractor_error"),
+        ("parsed", None),
+    ]
+    assert len(document.attachments) == 2
+
+    calls.clear()
+    first, second = ee.iter_attachment_payloads(data)
+    assert (first.occurrence_ref, first.reason_id) == ("1.2@0", "extractor_error")
+    assert (second.filename, second.data) == ("good.pdf", b"data")
+
+
+# ------------------------------------------------------------ 10: file-system oddities
+
+
+def ingest_rows(source, tmp_path, limits: Limits = LIMITS):
+    manifest = ee.ingest_path(source, ee.document_store(tmp_path / "s"), limits=limits)
+    return [(row.path, row.outcome, row.reason_id) for row in manifest.rows]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot create these names")
+def test_a_name_a_row_cannot_hold_is_skipped_and_the_run_goes_on(tmp_path) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "a\\b.eml").write_bytes(msg())
+    (source / "z.eml").write_bytes(msg())
+    assert ingest_rows(source, tmp_path) == [
+        ("a%5Cb.eml", "skipped", "file_unreadable"),
+        ("z.eml", "written", None),
+    ]
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="needs byte file names")
+def test_a_name_that_is_not_utf8_is_skipped_and_the_run_goes_on(tmp_path) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    with open(os.fsencode(source) + b"/caf\xe9.eml", "wb") as handle:
+        handle.write(msg())
+    (source / "z.eml").write_bytes(msg())
+    assert ingest_rows(source, tmp_path) == [
+        ("caf%E9.eml", "skipped", "file_unreadable"),
+        ("z.eml", "written", None),
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_a_fifo_is_skipped_and_never_opened_for_reading(tmp_path) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    os.mkfifo(source / "a.eml")
+    (source / "z.eml").write_bytes(msg())
+    # In a child process: without the fix the read blocks for ever.
+    code = (
+        "import sys, emailextract as ee\n"
+        "from emailextract.parse import Limits\n"
+        "m = ee.ingest_path(sys.argv[1], ee.document_store(sys.argv[2]), limits=Limits.untrusted())\n"
+        "print([(r.path, r.reason_id) for r in m.rows])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(source), str(tmp_path / "s")],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.stdout.strip() == "[('a.eml', 'file_unreadable'), ('z.eml', None)]", done.stderr
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/null"), reason="needs a device file")
+def test_a_link_to_a_device_is_skipped(tmp_path) -> None:
+    # /dev/null stands for /dev/zero: the same kind of file, without the endless read.
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "a.eml").symlink_to("/dev/null")
+    assert ingest_rows(source, tmp_path) == [("a.eml", "skipped", "file_unreadable")]
+
+
+def test_a_file_longer_than_its_stated_size_is_read_only_to_the_cap(tmp_path) -> None:
+    path = tmp_path / "a.eml"
+    path.write_bytes(b"x" * 5000)
+    assert len(ingest._read_regular(path, 100)) == 101
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or sys.platform == "win32", reason="needs symlinks")
+def test_a_symlink_loop_is_a_row_not_the_end_of_the_run(tmp_path) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "a.eml").symlink_to("a.eml")
+    (source / "z.eml").write_bytes(msg())
+    assert ingest_rows(source, tmp_path) == [
+        ("a.eml", "skipped", "file_unreadable"),
+        ("z.eml", "written", None),
+    ]
+
+
+# ------------------------------------------------------------ 11: memory per line
+
+
+def test_a_multipart_of_empty_lines_does_not_cost_hundreds_of_times_its_size() -> None:
+    data = msg(
+        b"Content-Type: multipart/mixed; boundary=B",
+        body=b"--B\r\n\r\n" + b"\r\n" * 100_000 + b"--B--\r\n",
+    )
+    tracemalloc.start()
+    try:
+        document = doc(data)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert document.status.status.value == "parsed"
+    assert peak < 60 * len(data), peak  # about 40 times now; over 140 before
+
+
+def test_the_line_table_reads_like_the_lines_it_replaced() -> None:
+    table = text_rules.LineTable("> a\r\n\r\n")
+    table.append(0, 3, 5, 1)
+    table.append(5, 5, 7, 0)
+    assert len(table) == 2
+    assert [(line.index, line.text, line.depth, line.blank) for line in table] == [
+        (0, "> a", 1, False),
+        (1, "", 0, True),
+    ]
+    assert table[-1] == table[1] and table[0:2] == (table[0], table[1])
+    with pytest.raises(IndexError):
+        table[2]
+
+
+# ------------------------------------------------------------ 12: lone surrogates
+
+
+def test_body_text_is_encodable_whatever_the_projection_returns(monkeypatch) -> None:
+    assemble = sys.modules["emailextract.assemble"]  # the root name is the function
+    real = assemble.display_text
+
+    def surrogate(raw, result):
+        return {path: "a\udc80b" for path in real(raw, result)}
+
+    monkeypatch.setattr(assemble, "display_text", surrogate)
+    data = msg(b"Content-Type: text/plain")
+    assert ee.body_text(data).text == "a\ufffdb"
+    assert doc(data).status.status.value == "parsed"
+
+
+# ------------------------------------------------------------ 13: attachment filenames
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("report.pdf", "report.pdf"),
+        ("r\u00e9sum\u00e9 (1).pdf", "r\u00e9sum\u00e9 (1).pdf"),
+        ("../../etc/passwd", "passwd"),
+        ("/etc/cron.d/x", "x"),
+        ("C:\\Windows\\win.ini", "win.ini"),
+        ("a\x00.txt\r\n", "a.txt"),
+        ("\u202efdp.exe", "fdp.exe"),
+        ("file.txt:stream", "file.txt_stream"),
+        ("..", None),
+        ("dir/", None),
+        ("", None),
+        (None, None),
+        ("CON.txt", "_CON.txt"),
+        (".hidden. ", "hidden"),
+    ],
+)
+def test_safe_filename_gives_a_basename_or_nothing(name, expected) -> None:
+    assert ee.safe_filename(name) == expected
+
+
+def test_safe_filename_fits_a_file_system() -> None:
+    kept = ee.safe_filename("\u00e9" * 400 + ".pdf")
+    assert len(kept.encode("utf-8")) <= 255 and kept.endswith(".pdf")
+
+
+# ------------------------------------------------------------ 14: error text
+
+
+def test_a_refusal_does_not_repeat_a_long_transfer_encoding() -> None:
+    data = att_msg(b"attachment\r\nContent-Transfer-Encoding: SECRET-" + b"A" * 100_000)
+    (refusal,) = ee.iter_attachment_payloads(data)
+    assert refusal.reason_id == "decode_failed"
+    assert len(refusal.detail) < 200
+
+
+def test_a_bad_manifest_path_is_not_repeated_in_the_error() -> None:
+    with pytest.raises(ValueError) as caught:
+        ingest.ManifestRow(path="secret\\name", container_hash="x", outcome="written")
+    assert "secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "read", [ee.body_text, lambda path: list(ee.iter_attachment_payloads(path))]
+)
+def test_a_missing_path_is_not_repeated_in_the_error(read, tmp_path) -> None:
+    with pytest.raises(FileNotFoundError) as caught:
+        read(tmp_path / "secret-name.eml")
+    assert "secret-name" not in str(caught.value)
+
+
+# ------------------------------------------------------------ the .msg boundary search
+
+
+def test_choosing_a_msg_boundary_is_linear_in_the_body() -> None:
+    body = " ".join(f"=_msg_alt_{n}" for n in range(40_000)).encode()
+    container = MsgContainer.__new__(MsgContainer)
+    started = time.perf_counter()
+    assert container._choose_boundary(body, b"") == b"=_msg_alt_40000"
+    assert time.perf_counter() - started < 2.0  # about 0.05 s now; several seconds before
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        (b"", b""),
+        (b"=_msg_alt_0", b"x"),
+        (b"=_msg_alt_10",),  # 1 is taken by 10
+        (b"=_msg_alt_0 =_msg_alt_1", b"=_msg_alt_2 =_msg_alt_4"),
+        (b"=_msg_alt_01 =_msg_alt_x =_msg_alt_=_msg_alt_0",),
+        (b"=_msg_alt_0" + b"9" * 50,),
+    ],
+)
+def test_the_msg_boundary_is_the_one_the_old_search_chose(parts) -> None:
+    n = 0
+    while any(b"=_msg_alt_%d" % n in part for part in parts):
+        n += 1
+    assert MsgContainer.__new__(MsgContainer)._choose_boundary(*parts) == b"=_msg_alt_%d" % n

@@ -446,6 +446,8 @@ class _Parts:
     hint: DecorativeHint
     referenced: str
     normalized_cid: str | None
+    #: A step of this occurrence's derivation raised: it holds only what the walker measured.
+    faulted: bool = False
 
 
 @dataclass(frozen=True)
@@ -828,68 +830,23 @@ def attachments(
     unreferenced_set = set(unreferenced)
 
     facts: list[_Parts] = []
+    occurrences: list[AttachmentOccurrence] = []
     for part in result.parts:
         if not is_attachment_part(part, parts):
             continue
-        filename_raw, filename_state, filename_text, filename_fallback = _filename(part)
-        cid = _header_text(part, "content-id")
-        disposition = _disposition(part)
-        decoded = decoded_payload(raw, part)
-        media = _media_as_written(part)
-        declared = (
-            TriValue(state=TriState.VALUE, value=media)
-            if media is not None
-            else TriValue(state=TriState.ABSENT)
-        )
-        magic = _magic_verdict(
-            decoded,
-            skipped_cap=part.body_sha256 is None,
-            own_body=part.body_span.length > 0,
-        )
-        introspection = not_built_in_phase1()
-        classifications = (
-            TriValue(state=TriState.VALUE, value=filename_text)
-            if filename_state in ("decoded", "fallback")
-            else TriValue()
-        )
-        normalized = normalized_cid(cid) if cid is not None else None
-        if normalized is None:
-            state = "n/a"
-        elif normalized in referenced_set:
-            state = "referenced"
-        else:
-            state = "unreferenced"
-        classification = _classify(disposition, filename_raw)
-        facts.append(
-            _Parts(
-                part=part,
-                index=len(facts),
-                classification=classification,
-                filename_raw=filename_raw,
-                filename_decoded=classifications,
-                filename_state=filename_state,
-                filename_fallback=filename_fallback,
-                cid=cid,
-                disposition=disposition,
-                size_bytes=None if decoded is None else len(decoded),
-                sha256=part.body_sha256,
-                verdicts=TypeVerdicts(
-                    declared_mime=declared,
-                    magic=magic,
-                    container_introspection=introspection,
-                    winner=type_winner(declared, magic, introspection),
-                    disagreement=disagrees((declared, magic, introspection)),
-                ),
-                hint=_hint(
-                    classification=classification,
-                    referenced=state,
-                    magic=magic,
-                    decoded=decoded,
-                ),
-                referenced=state,
-                normalized_cid=normalized,
-            )
-        )
+        # One attachment's failure is its own: the message and the others are still read.
+        try:
+            item = _derive(raw, part, len(facts), referenced_set)
+            occurrence = _occurrence(item)
+        except (AssertionError, MemoryError):
+            # Exhausted memory or a broken invariant is not a property of this attachment:
+            # the caller's one guard records the whole document.
+            raise
+        except Exception:  # noqa: BLE001 - a stage must never raise on input *content*
+            item = _faulted(part, len(facts))
+            occurrence = _occurrence(item)
+        facts.append(item)
+        occurrences.append(occurrence)
 
     caps = tuple(
         skip
@@ -897,12 +854,104 @@ def attachments(
         if item.sha256 is None and (skip := _cap_skip(item.part, result, limits)) is not None
     )
     return Attachments(
-        occurrences=tuple(_occurrence(item) for item in facts),
+        occurrences=tuple(occurrences),
         facts=tuple(facts),
         gaps=_gaps(raw, facts, unreferenced_set),
         caps=caps,
         dangling=tuple(dangling),
         unreferenced=tuple(unreferenced),
+    )
+
+
+def _derive(raw: bytes, part: PartShape, index: int, referenced_set: set[str]) -> _Parts:
+    """One occurrence's facts, derived from its own part."""
+    filename_raw, filename_state, filename_text, filename_fallback = _filename(part)
+    cid = _header_text(part, "content-id")
+    disposition = _disposition(part)
+    decoded = decoded_payload(raw, part)
+    media = _media_as_written(part)
+    declared = (
+        TriValue(state=TriState.VALUE, value=media)
+        if media is not None
+        else TriValue(state=TriState.ABSENT)
+    )
+    magic = _magic_verdict(
+        decoded,
+        skipped_cap=part.body_sha256 is None,
+        own_body=part.body_span.length > 0,
+    )
+    introspection = not_built_in_phase1()
+    classifications = (
+        TriValue(state=TriState.VALUE, value=filename_text)
+        if filename_state in ("decoded", "fallback")
+        else TriValue()
+    )
+    normalized = normalized_cid(cid) if cid is not None else None
+    if normalized is None:
+        state = "n/a"
+    elif normalized in referenced_set:
+        state = "referenced"
+    else:
+        state = "unreferenced"
+    classification = _classify(disposition, filename_raw)
+    return _Parts(
+        part=part,
+        index=index,
+        classification=classification,
+        filename_raw=filename_raw,
+        filename_decoded=classifications,
+        filename_state=filename_state,
+        filename_fallback=filename_fallback,
+        cid=cid,
+        disposition=disposition,
+        size_bytes=None if decoded is None else len(decoded),
+        sha256=part.body_sha256,
+        verdicts=TypeVerdicts(
+            declared_mime=declared,
+            magic=magic,
+            container_introspection=introspection,
+            winner=type_winner(declared, magic, introspection),
+            disagreement=disagrees((declared, magic, introspection)),
+        ),
+        hint=_hint(
+            classification=classification,
+            referenced=state,
+            magic=magic,
+            decoded=decoded,
+        ),
+        referenced=state,
+        normalized_cid=normalized,
+    )
+
+
+def _faulted(part: PartShape, index: int) -> _Parts:
+    """The occurrence whose derivation raised: the walker's own facts and nothing derived."""
+    declared = TriValue(state=TriState.ABSENT)
+    magic = TriValue(state=TriState.UNKNOWN, reason_id=MAGIC_UNDECODABLE)
+    introspection = not_built_in_phase1()
+    return _Parts(
+        part=part,
+        index=index,
+        classification=Classification.UNKNOWN,
+        filename_raw=None,
+        filename_decoded=TriValue(),
+        filename_state="absent",
+        filename_fallback=None,
+        cid=None,
+        disposition=None,
+        size_bytes=None,
+        sha256=part.body_sha256,
+        verdicts=TypeVerdicts(
+            declared_mime=declared,
+            magic=magic,
+            container_introspection=introspection,
+            winner=type_winner(declared, magic, introspection),
+            disagreement=False,
+        ),
+        hint=DecorativeHint(),
+        referenced="n/a",
+        normalized_cid=None,
+        faulted=True,
     )
 
 
@@ -953,6 +1002,8 @@ def _gaps(
     pairs: list[tuple[str, str]] = []
 
     for item in facts:
+        if item.faulted:
+            continue  # nothing was derived from it, and reading it again could raise again
         if item.filename_raw is None and _declares_message_rfc822(item.part):
             pairs.append((GAP_ATTACH_FILENAME_ABSENT, item.part.path))
         if item.verdicts.disagreement:

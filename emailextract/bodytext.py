@@ -57,6 +57,7 @@ mutation table and the measured cost.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final
@@ -92,6 +93,7 @@ __all__ = [
     "MAX_CHARS_CEILING",
     "body_text",
     "iter_attachment_payloads",
+    "safe_filename",
 ]
 
 #: The documented default for ``body_text``'s ``max_chars``: one million code points, which is
@@ -212,6 +214,10 @@ class AttachmentPayload:
     5.2 defaults applied, ``mediatype.effective_media_type_in``) -- the value to route on.
     ``size`` is ``len(data)``: the decoded byte count the manifest's ``size_bytes`` also
     carries.
+
+    **``filename`` is untrusted.** It is the sender's text, unchanged: it may hold ``../``,
+    an absolute path, NUL, CR/LF or bidirectional overrides. Never join it to a directory or
+    display it as it is; :func:`safe_filename` gives a basename for that.
     """
 
     occurrence_ref: str
@@ -248,6 +254,63 @@ class AttachmentRefusal:
     attachment_accessor_version: str = ATTACHMENT_ACCESSOR_VERSION
 
 
+# -------------------------------------------------------------------- the sender's strings
+
+#: The most of a sender's value an error ``detail`` repeats.
+_DETAIL_VALUE_CHARS: Final[int] = 80
+
+
+def _quoted(value: str | None) -> str | None:
+    """A sender's value as ``detail`` repeats it: bounded, control characters replaced."""
+    if value is None:
+        return None
+    kept = "".join(c if c.isprintable() else "?" for c in value[:_DETAIL_VALUE_CHARS])
+    return kept + "..." if len(value) > _DETAIL_VALUE_CHARS else kept
+
+
+#: The longest name most file systems take, in UTF-8 bytes.
+_MAX_NAME_BYTES: Final[int] = 255
+
+#: The device names Windows reserves, with or without an extension.
+_RESERVED_NAMES: Final[frozenset[str]] = frozenset(
+    ("con", "prn", "aux", "nul", "conin$", "conout$")
+    + tuple(f"{stem}{digit}" for stem in ("com", "lpt") for digit in "123456789\u00b9\u00b2\u00b3")
+)
+
+
+def safe_filename(name: str | None) -> str | None:
+    """A basename that is safe to create a file with, or ``None`` when nothing usable is left.
+
+    For :attr:`AttachmentPayload.filename`, which is the sender's own text. Keeps what
+    follows the last ``/`` or ``\\``; drops control, format (bidirectional overrides
+    included), surrogate and line-separator characters; replaces ``< > : " | ? *`` with
+    ``_``; strips leading and trailing dots and spaces; prefixes a Windows device name with
+    ``_``; and cuts the result to 255 UTF-8 bytes, keeping a short extension.
+
+    The result is a single name, never a path. It is **not unique** (two attachments can
+    give the same one, and file systems may ignore case) and says nothing about the content.
+    """
+    if not name:
+        return None
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    kept = "".join(
+        "_" if c in '<>:"|?*' else c
+        for c in base
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+    ).strip(". ")
+    if not kept:
+        return None
+    if kept.split(".", 1)[0].rstrip(" ").lower() in _RESERVED_NAMES:
+        kept = "_" + kept
+    if len(kept.encode("utf-8")) > _MAX_NAME_BYTES:
+        stem, dot, extension = kept.rpartition(".")
+        suffix = dot + extension if stem and len(extension.encode("utf-8")) <= 32 else ""
+        head = kept[: len(kept) - len(suffix)].encode("utf-8")
+        head = head[: _MAX_NAME_BYTES - len(suffix.encode("utf-8"))]
+        kept = (head.decode("utf-8", "ignore") + suffix).rstrip(". ")
+    return kept or None
+
+
 # ----------------------------------------------------------------------- the one open
 
 
@@ -268,7 +331,13 @@ def _open(source: object, limits: parse.Limits) -> tuple[bytes, object] | BodyRe
     """
     if hasattr(source, "raw_bytes") and hasattr(source, "container_facts"):
         return source.raw_bytes(), source
-    data = EmlContainer(source).raw_bytes()
+    try:
+        data = EmlContainer(source).raw_bytes()
+    except OSError as exc:
+        if exc.filename is None:
+            raise
+        # The same error, without the path in its text (the caller already holds it).
+        raise OSError(exc.errno, exc.strerror) from None
     decision = parse.parse(data, limits=limits)
     if decision.error is not None:
         return BodyRefusal(reason_id=decision.error.reason_id, detail=decision.error.detail)
@@ -501,6 +570,13 @@ def iter_attachment_payloads(
     for item in stage.facts:
         occurrence = stage.occurrences[item.index]
         reference = occurrence.occurrence_path
+        if item.faulted:
+            yield AttachmentRefusal(
+                occurrence_ref=reference,
+                reason_id=REASON_EXTRACTOR_ERROR,
+                detail="the attachment stage raised on this occurrence",
+            )
+            continue
         if item.hint.state is DecorativeHintState.RULE_ID:
             yield AttachmentRefusal(
                 occurrence_ref=reference,
@@ -549,7 +625,7 @@ def iter_attachment_payloads(
                 reason_id=REASON_DECODE_FAILED,
                 detail=(
                     "the transfer decode fell back to the raw text: "
-                    f"declared_cte={item.part.decode_chain.declared_cte}"
+                    f"declared_cte={_quoted(item.part.decode_chain.declared_cte)}"
                 ),
             )
             continue

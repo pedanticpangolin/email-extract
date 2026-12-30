@@ -80,6 +80,7 @@ from .bodytext import (
     BodyText,
     body_text,
     iter_attachment_payloads,
+    safe_filename,
 )
 from .ingest import (
     HIT,
@@ -242,6 +243,7 @@ __all__ = [
     "ingest_path",
     "is_installed",
     "iter_attachment_payloads",
+    "safe_filename",
     "limits_fingerprint",
     "link_child",
     "link_occurrence",

@@ -20,6 +20,13 @@ Versions moved: `DECODE_CHAIN_VERSION` 4, `QUOTE_RULES_VERSION` 6, `BODY_TEXT_VE
   attachment counts are bounded.
 * An empty or unreadable filename no longer fails the document.
 * `.msg` transport headers with no final line ending no longer swallow the body.
+* One attachment that cannot be read no longer fails the message.
+* `ingest_path` records FIFOs, devices, symlink loops and unrepresentable names as
+  `skipped(file_unreadable)` instead of hanging or aborting.
+* Line-heavy bodies use far less memory (large bodies of short lines take about twice as long);
+  the `.msg` boundary search is linear.
+* New `safe_filename()` for the untrusted attachment filename. Error text no longer repeats paths or
+  long sender values. No version stamp moved for this group.
 
 ### Changed
 

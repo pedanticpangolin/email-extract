@@ -190,7 +190,7 @@ def scan_view(raw: bytes, part: PartShape, part_text: text_stage.PartText) -> Vi
         for boundary, ordinal in zip(scan.boundaries, ordinals)
     )
     max_quote = max((boundary.ordinal or 0 for boundary in boundaries), default=0)
-    max_depth = max((line.depth for line in model.lines), default=0)
+    max_depth = max(model.lines.depths, default=0) if model.lines else 0
     level: ViewLevel | None = None
     if boundaries or max_quote >= 1 or max_depth >= 1:
         level = ViewLevel(

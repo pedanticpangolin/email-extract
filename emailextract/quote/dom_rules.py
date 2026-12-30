@@ -85,7 +85,7 @@ import bisect
 import codecs
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import Final, Iterable
+from typing import Final, Iterable, Sequence
 
 from .. import htmltext
 from ..walk import WorkCounter, iter_lines
@@ -217,7 +217,7 @@ def _code_point_reader(payload: bytes):
     return read
 
 
-def projection_lines(text: str) -> tuple[text_rules.Line, ...]:
+def projection_lines(text: str) -> "text_rules.LineTable":
     """The projection's physical lines, with code-point offsets and their ``>`` depths.
 
     The same one line model the plain view uses, over the projection's UTF-8 bytes; the
@@ -225,26 +225,17 @@ def projection_lines(text: str) -> tuple[text_rules.Line, ...]:
     projection's code points. Work is counted on :data:`WORK`, one step per line.
     """
     payload = text.encode("utf-8")
+    lines = text_rules.LineTable(text)
     if not payload:
-        return ()
+        return lines
     reader = _code_point_reader(payload)
-    lines: list[text_rules.Line] = []
-    for index, (start, content_end, term_end) in enumerate(iter_lines(payload, 0, len(payload))):
+    for start, content_end, term_end in iter_lines(payload, 0, len(payload)):
         WORK.add()
         char_start = reader(start)
         content_end_char = reader(content_end)
-        content = text[char_start:content_end_char]
-        lines.append(
-            text_rules.Line(
-                index=index,
-                start=char_start,
-                content_end=content_end_char,
-                term_end=reader(term_end),
-                text=content,
-                depth=text_rules.prefix_depth(content),
-            )
-        )
-    return tuple(lines)
+        depth = text_rules.prefix_depth(text[char_start:content_end_char])
+        lines.append(char_start, content_end_char, reader(term_end), depth)
+    return lines
 
 
 # ------------------------------------------------------------------ element reading
@@ -264,7 +255,7 @@ def _tokens(attributes: dict[str, str]) -> tuple[str, ...]:
     return tuple(attributes.get("class", "").split())
 
 
-def _line_of(starts: tuple[int, ...], position: int) -> int:
+def _line_of(starts: Sequence[int], position: int) -> int:
     """The index of the line containing ``position`` (the last line past the end)."""
     if not starts:
         return 0
@@ -273,7 +264,7 @@ def _line_of(starts: tuple[int, ...], position: int) -> int:
 
 
 def _lines_in_span(
-    lines: tuple[text_rules.Line, ...], starts: tuple[int, ...], start: int, end: int
+    lines: "text_rules.LineTable", starts: tuple[int, ...], start: int, end: int
 ) -> range:
     """The projection line indices a span ``[start, end)`` covers.
 
@@ -289,8 +280,8 @@ def _lines_in_span(
     return range(first, last + 1)  # lazy: the budget decides what is built
 
 
-def _depths(lines: tuple[text_rules.Line, ...], indices: Iterable[int]) -> tuple[int, ...]:
-    return tuple(lines[index].depth for index in indices)
+def _depths(lines: "text_rules.LineTable", indices: Iterable[int]) -> tuple[int, ...]:
+    return tuple(lines.depths[index] for index in indices)
 
 
 # ------------------------------------------------------------------ rule detection
@@ -352,7 +343,7 @@ def vendor_family_gap(attributes: dict[str, str], tokens: tuple[str, ...]) -> bo
 
 
 def _dom_span(
-    lines: tuple[text_rules.Line, ...], starts: tuple[int, ...], start: int, end: int
+    lines: "text_rules.LineTable", starts: tuple[int, ...], start: int, end: int
 ) -> tuple[int, int]:
     """The DOM boundary's span: the element extent ``[start, end)`` **exactly** (decision 40 as
     amended in 1.7b).
@@ -464,16 +455,17 @@ def _candidates(
     return found, fired, vendor_gap
 
 
-def _gt_runs(lines: tuple[text_rules.Line, ...]) -> list[tuple[int, int]]:
+def _gt_runs(lines: "text_rules.LineTable") -> list[tuple[int, int]]:
     """The maximal runs of consecutive lines with depth >= 1, as ``(first, last)`` pairs."""
     runs: list[tuple[int, int]] = []
     index = 0
+    depths = lines.depths
     while index < len(lines):
-        if lines[index].depth < 1:
+        if depths[index] < 1:
             index += 1
             continue
         last = index
-        while last + 1 < len(lines) and lines[last + 1].depth >= 1:
+        while last + 1 < len(lines) and depths[last + 1] >= 1:
             last += 1
         runs.append((index, last))
         index = last + 1
@@ -517,7 +509,7 @@ def scan_projection(projection: htmltext.HtmlProjection) -> DomScan:
     by_ordinal = {element.ordinal: element for element in elements}
     next_sibling = _next_sibling_ordinals(elements)
     lines = projection_lines(projection.text)
-    starts = tuple(line.start for line in lines)
+    starts = lines.starts
 
     candidates, fired, vendor_gap = _candidates(
         elements, by_ordinal, next_sibling, len(projection.text)

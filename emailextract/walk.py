@@ -976,13 +976,18 @@ def _segment(
     ``body.boundary_disagreement`` (the declared grammar is not what the bytes
     say) and the tail runs to the end of the body; nothing is guessed.
     """
-    lines = list(_iter_lines(raw, body.offset, body.end))
     delimiters: list[RawSpan] = []
     kinds: list[str] = []
-    for index, (line_start, content_end, term_end) in enumerate(lines):
-        content = raw[line_start:content_end]
-        if not content.startswith(b"--" + boundary):
+    marker = b"--" + boundary
+    # One line is held at a time, plus the one before it: a list of every line costs far more
+    # memory than the body itself.
+    previous: tuple[int, int, int] | None = None
+    for line in _iter_lines(raw, body.offset, body.end):
+        line_start, content_end, term_end = line
+        before, previous = previous, line
+        if not raw.startswith(marker, line_start, content_end):
             continue
+        content = raw[line_start:content_end]
         rest = content[2 + len(boundary) :]
         if rest == b"" or rest.strip(b" \t") == b"":
             kind = "open"
@@ -991,8 +996,8 @@ def _segment(
         else:
             continue
         region_start = line_start
-        if index > 0:
-            prev_start, prev_content_end, prev_term_end = lines[index - 1]
+        if before is not None:
+            _prev_start, prev_content_end, prev_term_end = before
             if prev_term_end == line_start and prev_content_end < prev_term_end:
                 region_start = prev_content_end
         if delimiters and region_start < delimiters[-1].end:

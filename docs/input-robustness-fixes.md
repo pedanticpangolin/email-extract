@@ -1,6 +1,6 @@
 # Input robustness fixes: what changed and what remains
 
-Fixes findings 1 to 9 of `docs/input-robustness-review.md` (branch `claude/input-robustness-review`).
+Fixes findings 1 to 14 of `docs/input-robustness-review.md` (branch `claude/input-robustness-review`).
 Tests: `tests/test_input_robustness.py`. The package version is unchanged and nothing is released.
 
 ## Limits
@@ -40,17 +40,60 @@ Other pins updated: the accessor, CFB, MAPI reader and `.msg` projection version
 `sibling_blockquotes`, which now records its cap. The new tests are declared in
 `docs/design/phase1-turn-declarations.md`.
 
+## Second pass: findings 8 and 10 to 14, and the boundary search
+
+No version stamp moved in this pass. Output for ordinary mail is unchanged: no golden file, label or
+behavior-ledger line was edited.
+
+| Finding | Change |
+|---|---|
+| 8 isolation | An attachment whose derivation raises is its own failure: its part is `failed(extractor_error)`, its occurrence keeps only what the walker measured (content hash; no name, size or type), `iter_attachment_payloads` refuses it `extractor_error`, and the message stays `parsed`. `MemoryError` and `AssertionError` still fail the whole document. No input is known to raise there now; the test injects the fault. |
+| 10 file system | `ingest_path` records `skipped(file_unreadable)` for anything that is not a regular file (FIFO, device, link to one), for a symlink loop, and for a name holding `\` or bytes that are not UTF-8. The row holds such a name percent-escaped (`a%5Cb.eml`, `caf%E9.eml`), so it can equal the row path of a file literally named that way. At most cap + 1 bytes are read. |
+| 11 memory | The walker holds two lines of a multipart body, not all of them. The quote stage keeps four integers per line instead of one object. |
+| 12 surrogates | The body view replaces any lone surrogate with U+FFFD before it is returned or digested. No input is known to produce one now. |
+| 13 filenames | `AttachmentPayload.filename` is unchanged and documented as untrusted. New: `safe_filename()`. |
+| 14 error text | The `decode_failed` detail repeats at most 80 characters of the declared encoding, unprintable ones replaced. The `ManifestRow` path error no longer repeats the path. An `OSError` for an unreadable source keeps its class and `errno` but has no `filename`. |
+| boundary search | `.msg` boundary choice reads each body once. It picks the same boundary as before. |
+
+Measured on CPython 3.13, Linux, one shared 4-core machine; read as orders of magnitude.
+
+| Input to `assemble` (boundary row: `MsgContainer`) | Before (`0b2368a`) | After |
+|---|---|---|
+| 4 MB multipart of empty lines | 699 MB, 8 to 11 s | 84 MB, 4 to 5 s |
+| 4 MB plain body of empty lines | 695 MB, 7 to 8 s | 82 MB, 5 s |
+| 1.5 MB of 3-byte lines | 160 MB, 1.6 s | 40 MB, **3.1 s** |
+| 4 MB of 50-byte lines | 160 MB, 0.3 s | 40 MB, **0.6 s** |
+| `.msg` body of 10k / 20k / 40k / 80k `=_msg_alt_N` | 0.4 / 1.1 / 4.5 / 20.5 s | 0.02 / 0.04 / 0.06 / 0.14 s |
+
+The bold cells are the cost of finding 11's fix: a line is now built each time a rule reads it, so a
+large body of short non-empty lines takes about twice as long. A few hundred lines take no
+noticeable time either way.
+
+Full suite, before (`0b2368a`) and after. Skips: two need `lxml`, one needs `word-extract`.
+
+| CPython | Before | After |
+|---|---|---|
+| 3.13 | 2788 passed, 3 skipped | 2826 passed, 3 skipped |
+| 3.11 | 2787 passed, 1 failed, 3 skipped | 2825 passed, 1 failed, 3 skipped |
+| 3.12 | 2788 passed, 3 skipped | 2825 passed, 1 failed, 3 skipped |
+
+Each failure is `test_dates.py::test_the_parser_is_linear_in_the_input`, a wall-clock ratio over code
+this pass does not touch; `test_dates.py` passed 3 of 3 runs alone on 3.11 and on 3.12. `docextract-hub`
+was not run again in this pass.
+
 ## Still open
 
-* Findings 10 (file-system oddities), 11 (multipart line-list memory), 12 (fixed for the charset
-  cause only; no separate check on `body_text`), 13 (unsanitised filenames) and 14 (error text).
-* Finding 8: the causes are fixed, but a new attachment-stage fault would still fail the whole
-  document; failures are not isolated per attachment.
-* Seen by reading, not timed: `msgcontainer._choose_boundary` rescans every body once per candidate,
-  so a body containing many `=_msg_alt_N` strings is quadratic.
+* **Memory per delimiter line.** A multipart that is mostly boundary lines still costs about 200 MB
+  per MB of input (1 MB of `--B` lines: 212 MB, before and after), because every delimiter and empty
+  part is recorded, past `max_parts` too. Bounding it changes the recorded regions, so it was not done.
+* `ingest_path` given **one file** (not a directory) records it `file_unreadable`: the file's path is
+  joined to its own name. Present before these fixes (seen on `0b2368a`); not in the review; not changed.
+* An unreadable subdirectory probably still aborts the run (`os.scandir` is unguarded). By reading
+  only; a suspicion in the review, not one of its findings.
+* `body_text` and `iter_attachment_payloads` still block on a FIFO path handed to them directly.
 * `.msg` attachments past 2,048, like parts past `max_parts`, get no per-item refusal from
   `iter_attachment_payloads`.
-* Not measured: full 64 MB inputs, Python 3.12 and 3.14, Windows (the suite ran on 3.11 and 3.13).
+* Not measured: full 64 MB inputs, Python 3.14, Windows, macOS.
 
 ## What `docextract-hub` needs
 

@@ -36,6 +36,7 @@ swallowed stage bug fails loudly there instead of hiding.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Final, Mapping
 
@@ -324,7 +325,23 @@ def _document_status(result: WalkResult) -> StatusOutcome:
     return StatusOutcome(status=Status.PARSED)
 
 
+#: A code point that cannot be written as UTF-8.
+_SURROGATE: Final[re.Pattern[str]] = re.compile("[\ud800-\udfff]")
+
+
 def selected_body_text(
+    raw: bytes, result: WalkResult, *, limits: Limits
+) -> tuple[BodyView, str | None, str]:
+    """:func:`_chosen_body_text`, with any lone surrogate replaced by U+FFFD.
+
+    The decoders refuse them already; this holds whatever a projection does, so the text
+    handed out and the text digested can always be written as UTF-8.
+    """
+    view, locator, text = _chosen_body_text(raw, result, limits=limits)
+    return view, locator, _SURROGATE.sub("\ufffd", text)
+
+
+def _chosen_body_text(
     raw: bytes, result: WalkResult, *, limits: Limits
 ) -> tuple[BodyView, str | None, str]:
     """D14's body view, the part it chose and that part's decoded text.
@@ -397,6 +414,17 @@ def _content_fingerprint(
     )
 
 
+def _part_status(
+    result: WalkResult, locator: str, capped: set[str], faulted: set[str]
+) -> StatusOutcome:
+    """One part's status: its cap, else a failed attachment derivation, else ``parsed``."""
+    if locator in capped:
+        return StatusOutcome(status=Status.SKIPPED, reason=_cap_reason(result, locator))
+    if locator in faulted:
+        return StatusOutcome(status=Status.FAILED, reason="extractor_error")
+    return StatusOutcome(status=Status.PARSED)
+
+
 def _part_records(
     result: WalkResult,
     attachments: Mapping[str, Any],
@@ -427,6 +455,7 @@ def _part_records(
         for section in result.unknown_sections
         if section.value.reason_id in CAP_REASONS
     }
+    faulted = {path for path, item in attachments.items() if item.faulted}
     records: list[PartRecord] = []
     for part in result.parts:
         media = _media(part, by_path)
@@ -452,11 +481,7 @@ def _part_records(
             classification = Classification.UNKNOWN
             hint = DecorativeHint()
             verdicts = None
-        status = (
-            StatusOutcome(status=Status.SKIPPED, reason=_cap_reason(result, part.path))
-            if part.path in capped
-            else StatusOutcome(status=Status.PARSED)
-        )
+        status = _part_status(result, part.path, capped, faulted)
         size_bytes = part.body_span.length
         sha256 = part.body_sha256
         stream_ref = None

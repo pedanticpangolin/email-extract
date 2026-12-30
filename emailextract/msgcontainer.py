@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import re
 import struct
 from dataclasses import replace
 from typing import Mapping, NamedTuple, Sequence
@@ -188,6 +189,9 @@ _SUB = "__substg1.0_"
 #: The synthetic boundary's alphabet: a boundary must not occur in any body, so it is built
 #: from a counter until it is absent -- deterministic, so the same bytes give the same one.
 _BOUNDARY_BASE = b"=_msg_alt_"
+#: An occurrence of the base and the digits after it. Twenty digits is far past any counter
+#: the search can reach, and keeps a long digit run from costing its length squared.
+_BOUNDARY_USE = re.compile(re.escape(_BOUNDARY_BASE) + rb"([0-9]{1,20})")
 _BLANK = b"\r\n"
 
 
@@ -1093,12 +1097,18 @@ class MsgContainer:
         Compared against each part separately: concatenating them would copy a large body
         for no reason (D10's memory budget).
         """
+        # One pass over each part collects every number already taken, so the cost does not
+        # grow with the number of candidates tried. ``candidate(n)`` occurs in a part exactly
+        # when ``str(n)`` is a prefix of the digits following some occurrence of the base.
+        taken: set[bytes] = set()
+        for part in parts:
+            for match in _BOUNDARY_USE.finditer(part):
+                digits = match.group(1)
+                taken.update(digits[:length] for length in range(1, len(digits) + 1))
         counter = 0
-        while True:
-            candidate = _BOUNDARY_BASE + str(counter).encode("ascii")
-            if all(candidate not in part for part in parts):
-                return candidate
+        while str(counter).encode("ascii") in taken:
             counter += 1
+        return _BOUNDARY_BASE + str(counter).encode("ascii")
 
     # ------------------------------------------------------------ the transport rows
 
