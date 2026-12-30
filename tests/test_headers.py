@@ -173,8 +173,8 @@ def test_the_lone_cr_gap_is_recorded_in_the_header_region() -> None:
 
 
 def test_the_walker_tolerance_bumps_the_parser_version() -> None:
-    """The tolerance is a versioned walker behaviour change: EMAIL_PARSER_VERSION is 2."""
-    assert EMAIL_PARSER_VERSION == "2"
+    """The tolerance is a versioned walker behaviour change: EMAIL_PARSER_VERSION moved to 2 (3 since)."""
+    assert EMAIL_PARSER_VERSION == "3"
     # The helper both the walker and the header stage use.
     assert leading_prelude(b"\xef\xbb\xbfFrom: a\r\n", 0) == (3, 0)
     assert leading_prelude(b"From a@b Tue\r\nFrom: x\r\n", 0) == (0, 14)
