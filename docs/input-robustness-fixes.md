@@ -83,9 +83,10 @@ was not run again in this pass.
 
 ## Still open
 
-* **Memory per delimiter line.** A multipart that is mostly boundary lines still costs about 200 MB
-  per MB of input (1 MB of `--B` lines: 212 MB, before and after), because every delimiter and empty
-  part is recorded, past `max_parts` too. Bounding it changes the recorded regions, so it was not done.
+* **Memory per delimiter line** is fixed: see "Memory bound for boundary lines" below.
+* **Memory per header line.** Header regions under `max_header_bytes` still make one field per line:
+  four parts of 250 KB of short header lines (1 MB) peak at about 106 MB. Bounding it would drop
+  recorded fields, so it was not done.
 * `ingest_path` given **one file** (not a directory) records it `file_unreadable`: the file's path is
   joined to its own name. Present before these fixes (seen on `0b2368a`); not in the review; not changed.
 * An unreadable subdirectory probably still aborts the run (`os.scandir` is unguarded). By reading
@@ -95,7 +96,25 @@ was not run again in this pass.
   `iter_attachment_payloads`.
 * Not measured: full 64 MB inputs, Python 3.14, Windows, macOS.
 
-## What `docextract-hub` needs
+## Memory bound for boundary lines
+
+`EMAIL_PARSER_VERSION` 2 -> 3, so `docextract-hub`'s email stamp `"2|4"` becomes `"3|4"`
+(`registry.py`, and the literals in `tests/test_export_write.py` and `tests/test_msg_container.py`).
+`OUTPUT_SCHEMA_VERSION` and every other constant are unchanged; no record shape moved.
+
+`assemble` with `Limits.untrusted()`, CPython 3.13, Linux, 1 MB of `--B` lines unless said otherwise:
+
+| Input | Before (`319096a`) | After |
+|---|---|---|
+| 1 MB (traced peak) | 184 MB, 199,001 cap rows | under 5 MB, 1,001 cap rows |
+| 4 MB (process RSS) | 815 MB | 51 MB |
+| 64 MB (process RSS) | not run | 282 MB |
+
+The committed corpus reads the same: the `walk` ledger's "3|4" lines equal its "2|4" lines.
+`tests/golden/eml_golden.json` was re-recorded (version strings, run ids and store keys only) and its
+line in `tests/ledger/label_ledger.json` updated. **That ledger asks for owner approval.**
+
+## What `docextract-hub` needs for the earlier fixes
 
 Not changed here. Run at hub `4b2337e` with `word-extract` and `workbook-extract` not installed:
 `master` of this repository gives 3442 passed, 1 failed, 204 skipped; this branch gives 3425 passed,

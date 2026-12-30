@@ -12,7 +12,19 @@ All notable changes to `email-extract`. The format follows
   message with its line table, the one `body_text` returns marked `selected`, and the parts the
   walker skipped in `unread_parts`. A `text/html` view's text keeps element boundaries, so words in
   neighbouring blocks stay apart. `body_text`, the digest and the frozen HTML projection are
-  unchanged; no other version moved.
+  unchanged; this change moved no other version.
+
+### Memory bound for messages made of boundary lines
+
+`EMAIL_PARSER_VERSION` 3. A message is walked as before unless its caps leave more than 1,000 parts
+unread (`walk.MAX_UNREAD_PARTS`).
+
+* Past that, the rest of a multipart is one cap region and one `RunRecord.caps` row
+  (`part_count_cap`, or `depth_cap`) instead of one per part. Its locator ends in `+`
+  (`1.2000+`: that part and every later sibling) and its size covers them all. The number of
+  parts folded is not recorded.
+* Splitting a multipart holds two integers per delimiter line. A header region over
+  `max_header_bytes` is no longer parsed into fields first. Neither changes any output.
 
 ### Input robustness
 

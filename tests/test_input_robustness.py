@@ -12,17 +12,20 @@ import subprocess
 import sys
 import time
 import tracemalloc
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import emailextract as ee
-from emailextract import attach, cfb, ingest, msgcontainer
+from emailextract import attach, cfb, ingest, msgcontainer, walk
 from emailextract.container import EmlContainer
+from emailextract.evals import gates
 from emailextract.msgcontainer import MsgContainer
 from emailextract.parse import Limits
 from emailextract.quote import text_rules
 from emailextract.walk import iter_lines
+from tests.support import legacy_walk
 from tools.cfb_writer import build_cfb, storage, stream
 
 LIMITS = Limits.untrusted()
@@ -586,3 +589,78 @@ def test_the_msg_boundary_is_the_one_the_old_search_chose(parts) -> None:
     while any(b"=_msg_alt_%d" % n in part for part in parts):
         n += 1
     assert MsgContainer.__new__(MsgContainer)._choose_boundary(*parts) == b"=_msg_alt_%d" % n
+
+
+# ------------------------------------------------------------------ delimiter lines
+
+_MIXED = b"Content-Type: multipart/mixed; boundary=B"
+
+
+def _peak(call):
+    tracemalloc.start()
+    try:
+        result = call()
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+def test_a_message_of_boundary_lines_is_memory_bounded_and_the_fold_is_recorded() -> None:
+    data = msg(_MIXED, body=b"--B\r\n" * 100_000)
+    document, peak = _peak(lambda: doc(data))
+    # About 4 MB on CPython 3.13; one object per delimiter line was about 95 MB.
+    assert peak < 20 * 1024 * 1024
+    assert document.status.status.value == "parsed"
+    assert len(document.parts) == LIMITS.max_parts
+    caps = document.run_record.caps
+    # The root takes one part, 999 children the rest; 1,000 more are listed, one row folds the rest.
+    assert [c.cap_id for c in caps] == ["part_count_cap"] * (walk.MAX_UNREAD_PARTS + 1)
+    walked = walk.walk(EmlContainer(data), limits=LIMITS)
+    assert gates.holes(walked.regions, len(data)) == []
+    folded = [r for r in walked.regions if r.path.endswith("+")]
+    assert [(r.kind, r.path) for r in folded] == [("part_count_cap", "1.2000+")]
+    assert folded[0].span.end == len(data)
+    assert caps[-1].declared_size_bytes == folded[0].span.length
+    assert walked.unknown_sections[-1].section == "1.2000+"
+
+
+@pytest.mark.parametrize("children, folds", [(1999, 0), (2000, 1)])
+def test_parts_are_listed_one_by_one_until_too_many_are_unread(children, folds) -> None:
+    data = msg(_MIXED, body=b"--B\r\n\r\nx\r\n" * children + b"--B--\r\nafter\r\n")
+    walked = walk.walk(EmlContainer(data), limits=LIMITS)
+    reference = legacy_walk.walk(EmlContainer(data), limits=LIMITS)
+    assert sum(r.path.endswith("+") for r in walked.regions) == folds
+    assert (walked.regions == reference.regions) is (folds == 0)
+    assert walked.parts == reference.parts
+    # The close delimiter and the epilogue are accounted as before, after the fold.
+    assert walked.regions[-2:] == reference.regions[-2:]
+    assert gates.holes(walked.regions, len(data)) == []
+
+
+def test_parts_too_deep_to_read_fold_as_a_depth_cap() -> None:
+    inner = b"--B\r\nContent-Type: multipart/mixed; boundary=C\r\n\r\n" + b"--C\r\n" * 5000
+    data = msg(_MIXED, body=inner + b"--C--\r\n--B\r\n\r\nlast\r\n--B--\r\n")
+    limits = replace(LIMITS, max_depth=2)
+    walked = walk.walk(EmlContainer(data), limits=limits)
+    folded = [r for r in walked.regions if r.path.endswith("+")]
+    assert [(r.kind, r.path) for r in folded] == [("depth_cap", "1.1.1001+")]
+    assert [p.path for p in walked.parts] == ["1", "1.1", "1.2"]  # the sibling is still read
+    assert gates.holes(walked.regions, len(data)) == []
+
+
+def test_delimiter_lines_after_the_close_are_not_held() -> None:
+    data = msg(_MIXED, body=b"--B--\r\n" * 100_000)
+    document, peak = _peak(lambda: doc(data))
+    assert peak < 10 * 1024 * 1024
+    assert len(document.parts) == 1
+
+
+def test_an_over_cap_header_region_is_not_parsed_into_fields() -> None:
+    data = b"--B\r\n" * 100_000  # no empty line: the whole message is one header region
+    document, peak = _peak(lambda: doc(data))
+    assert peak < 10 * 1024 * 1024
+    assert (document.status.status.value, document.status.reason) == ("skipped", "header_bytes_cap")
+    assert [(c.cap_id, c.declared_size_bytes) for c in document.run_record.caps] == [
+        ("header_bytes_cap", len(data))
+    ]

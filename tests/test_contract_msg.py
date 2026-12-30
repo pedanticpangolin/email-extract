@@ -231,11 +231,11 @@ def test_verbatim_reasons_gain_container_stream() -> None:
 def test_output_schema_version_is_six() -> None:
     """``OUTPUT_SCHEMA_VERSION`` moved 5 -> 6; the record defaults follow the constant."""
     assert versions.OUTPUT_SCHEMA_VERSION == "6"
-    # ``EMAIL_PARSER_VERSION`` does not move with it, and this turn added no CFB reader version:
+    # ``EMAIL_PARSER_VERSION`` did not move with it (it is 3 since the boundary-line fold), and this turn added no CFB reader version:
     # ``CFB_VERSION``/``MSG_READER_VERSION``/``MSG_PROJECTION_VERSION`` arrive in Turn 1b.10b.
-    assert versions.EMAIL_PARSER_VERSION == "2"
+    assert versions.EMAIL_PARSER_VERSION == "3"
     assert RunRecord(run_id="r").output_schema_version == "6"
-    assert RunRecord(run_id="r").email_parser_version == "2"
+    assert RunRecord(run_id="r").email_parser_version == "3"
     assert EmailDocument(
         container_kind=ContainerKind.RFC822,
         container_hash="a" * 64,

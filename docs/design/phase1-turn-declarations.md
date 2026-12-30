@@ -1872,6 +1872,11 @@ test: tests/test_input_robustness.py::test_a_bad_manifest_path_is_not_repeated_i
 test: tests/test_input_robustness.py::test_a_missing_path_is_not_repeated_in_the_error
 test: tests/test_input_robustness.py::test_choosing_a_msg_boundary_is_linear_in_the_body
 test: tests/test_input_robustness.py::test_the_msg_boundary_is_the_one_the_old_search_chose
+test: tests/test_input_robustness.py::test_a_message_of_boundary_lines_is_memory_bounded_and_the_fold_is_recorded
+test: tests/test_input_robustness.py::test_parts_are_listed_one_by_one_until_too_many_are_unread
+test: tests/test_input_robustness.py::test_parts_too_deep_to_read_fold_as_a_depth_cap
+test: tests/test_input_robustness.py::test_delimiter_lines_after_the_close_are_not_held
+test: tests/test_input_robustness.py::test_an_over_cap_header_region_is_not_parsed_into_fields
 stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released; later, the input-robustness fixes added `tests/test_input_robustness.py` (`docs/input-robustness-fixes.md`)
 ```
 

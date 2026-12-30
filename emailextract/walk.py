@@ -59,6 +59,14 @@ status on, and adding a field to ``WalkResult`` would move the behaviour ledger'
 ``contracts`` fingerprint (``tools/behavior_ledger.contract_records()`` hashes this
 module's dataclasses), which this turn may not do.
 
+A message made of delimiter lines can hold hundreds of thousands of parts, so the parts a
+cap leaves unread are not all listed. The first :data:`MAX_UNREAD_PARTS` of a message get
+their own entry as above. After that, the rest of a multipart's parts are **one** region and
+one entry: the reason is ``part_count_cap`` (``depth_cap`` when they are too deep to
+descend into), the span runs from the first folded part to the end of the last one (the
+delimiter lines between them included) and the locator is the first folded part's with a
+``+`` appended (``1.2001+``: that part and every later sibling). Nothing is unaccounted.
+
 The boundary rule is one rule for all five caps: **a value equal to the cap is allowed,
 one over is a hit**.
 """
@@ -70,6 +78,8 @@ import binascii
 import codecs
 import quopri
 import re
+from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final, Mapping
 
@@ -100,6 +110,7 @@ __all__ = [
     "Region",
     "UnknownSection",
     "MAIL_CODECS",
+    "MAX_UNREAD_PARTS",
     "WORK",
     "WalkResult",
     "WorkCounter",
@@ -172,6 +183,11 @@ CAP_LIMIT_FIELDS: Final[Mapping[str, str]] = {
     CAP_REASON_HEADER_BYTES: "max_header_bytes",
 }
 
+#: How many parts a cap left unread get their own entry before the rest of a multipart is
+#: folded into one (see the module docstring). Not a ``Limits`` field: it bounds what is
+#: written down about the unread parts, not what is read.
+MAX_UNREAD_PARTS: Final[int] = 1000
+
 #: The three CFB cap reasons (Turn 1b.1). They join ``REASON_TABLE[Status.SKIPPED]``
 #: but **not** :data:`CAP_REASONS`: they are the CFB reader's own caps, enforced by
 #: ``cfb.check_caps`` (Turn 1b.3), not by the walker, and their ``Limits`` fields live
@@ -241,11 +257,12 @@ class _WalkState:
     :attr:`WalkResult.unknown_sections`.
     """
 
-    __slots__ = ("caps", "decoded_total", "limits")
+    __slots__ = ("caps", "decoded_total", "limits", "unread_parts")
 
     def __init__(self, limits: parse.Limits | None) -> None:
         self.limits = limits
         self.decoded_total = 0
+        self.unread_parts = 0
         self.caps: list[UnknownSection] = []
 
 
@@ -768,7 +785,8 @@ def _walk_part(
     ``(delimiter, child)`` pair in reverse, and the loop pops them back into the recursion's append
     order. ``tests/test_walk_iterative.py`` proves the equivalence against the frozen recursive
     reference in ``tests/support/legacy_walk.py`` over every committed fixture and a seeded tree
-    corpus.
+    corpus. The one departure: past :data:`MAX_UNREAD_PARTS` unread parts the rest of a multipart
+    is folded into one region.
     """
     stack: list[tuple[str, object]] = [(_VISIT, (span, path, parent_path, depth))]
     while stack:
@@ -781,6 +799,7 @@ def _walk_part(
             parts.append(item)  # type: ignore[arg-type]
         else:  # _CAP: the reason, the locator and the accounted span
             reason, locator, cap_span = item  # type: ignore[misc]
+            state.unread_parts += 1
             _cap_hit(regions, state.caps, reason, locator, cap_span)
 
 
@@ -801,10 +820,10 @@ def _walk_visit(
     if not _part_count_allows(limits, len(parts)):
         # Beyond the part cap: the part is not emitted, and its bytes are accounted as one
         # unread region. Checked first, so nothing of the part is read to decide it.
+        state.unread_parts += 1
         _cap_hit(regions, state.caps, CAP_REASON_PART_COUNT, path, span)
         return
     headers, body, gaps = _split_headers_body(raw, span.offset, span.end)
-    fields, field_gaps = header_fields_at(raw, span.offset, headers.end)
     prelude_span = None
     header_start = span.offset
     if path == "1":
@@ -814,8 +833,6 @@ def _walk_visit(
             prelude_span = RawSpan(span.offset, prelude_len, path)
             header_start = span.offset + prelude_len
             headers, body, gaps = _split_headers_body(raw, header_start, span.end)
-            fields, field_gaps = header_fields_at(raw, header_start, headers.end)
-    gaps.extend(field_gaps)
     if prelude_span is not None:
         regions.append(Region("prelude", path, prelude_span))
 
@@ -823,6 +840,7 @@ def _walk_visit(
         # The header region is over the cap: it is not parsed field by field, the whole
         # part is skipped and its bytes are one unread region (the prelude, if any, was
         # already accounted, so the region starts at the headers).
+        state.unread_parts += 1
         _cap_hit(
             regions,
             state.caps,
@@ -831,6 +849,11 @@ def _walk_visit(
             RawSpan(header_start, span.end - header_start, path),
         )
         return
+
+    # Parsed only now: one field object per line of an over-cap header region would cost
+    # hundreds of times its size before the cap dropped it.
+    fields, field_gaps = header_fields_at(raw, header_start, headers.end)
+    gaps.extend(field_gaps)
 
     content_type_value = _header_value(fields, raw, "content-type")
     media, params = _split_params(content_type_value) if content_type_value else ("", {})
@@ -881,7 +904,21 @@ def _walk_visit(
                 stack.append((_REGION, Region("epilogue", path, epilogue)))
             for tail in reversed(delimiters[len(chunks) :]):
                 stack.append((_REGION, Region("delimiter", path, tail)))
-            for index in range(len(chunks) - 1, -1, -1):
+            listed = _listed_children(state, len(chunks), len(parts), depth + 1)
+            if listed < len(chunks):
+                # Too many parts left to list one by one: from here to the end of the last
+                # one is a single unread region (popped after the delimiter in front of it).
+                first, last = chunks[listed], chunks[len(chunks) - 1]
+                locator = f"{path}.{listed + 1}+"
+                folded = RawSpan(first.offset, last.end - first.offset, locator)
+                reason = (
+                    CAP_REASON_PART_COUNT
+                    if _depth_allows(limits, depth + 1)
+                    else CAP_REASON_DEPTH
+                )
+                stack.append((_CAP, (reason, locator, folded)))
+                stack.append((_REGION, Region("delimiter", path, delimiters[listed])))
+            for index in range(listed - 1, -1, -1):
                 chunk = chunks[index]
                 child_span = RawSpan(chunk.offset, chunk.length, f"{path}.{index + 1}")
                 if not _depth_allows(limits, depth + 1):
@@ -965,19 +1002,59 @@ def _norm_cte(declared: str | None) -> str | None:
     return declared.strip().lower() if declared else None
 
 
+def _listed_children(state: _WalkState, children: int, emitted: int, depth: int) -> int:
+    """How many of a multipart's ``children`` parts, from the first, are walked one by one.
+
+    Each of them either becomes a part or takes one of the :data:`MAX_UNREAD_PARTS` entries,
+    so a message whose caps leave no more than that many parts unread is listed in full.
+    """
+    limits = state.limits
+    if limits is None:
+        return children
+    room = max(0, MAX_UNREAD_PARTS - state.unread_parts)
+    if _depth_allows(limits, depth):
+        room += max(0, limits.max_parts - emitted)
+    return min(children, room)
+
+
+class _Spans(Sequence):
+    """Spans held as two integer arrays; a :class:`RawSpan` is built when one is read.
+
+    A multipart body can be almost all delimiter lines, and one object per line costs
+    hundreds of times the line.
+    """
+
+    __slots__ = ("ends", "starts")
+
+    def __init__(self, starts: memoryview, ends: memoryview) -> None:
+        self.starts = starts
+        self.ends = ends
+
+    def __len__(self) -> int:
+        return len(self.starts)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return _Spans(self.starts[index], self.ends[index])
+        start = self.starts[index]
+        return RawSpan(start, self.ends[index] - start, "")
+
+
 def _segment(
     raw: bytes, body: RawSpan, boundary: bytes
-) -> tuple[RawSpan, list[RawSpan], list[RawSpan], RawSpan, bool, list[str]] | None:
+) -> tuple[RawSpan, Sequence[RawSpan], Sequence[RawSpan], RawSpan, bool, list[str]] | None:
     """Split a multipart body into preamble, delimiter regions, chunks, epilogue.
 
     Returns ``None`` when the declared boundary never appears. The CRLF that
     precedes a delimiter line is attached to the delimiter (RFC 2046), so the
     regions tile the body exactly. A missing close delimiter is recorded as
     ``body.boundary_disagreement`` (the declared grammar is not what the bytes
-    say) and the tail runs to the end of the body; nothing is guessed.
+    say) and the tail runs to the end of the body; nothing is guessed. Delimiter
+    lines after the first close delimiter are part of the epilogue.
     """
-    delimiters: list[RawSpan] = []
-    kinds: list[str] = []
+    starts = array("q")
+    ends = array("q")
+    closed = False
     marker = b"--" + boundary
     # One line is held at a time, plus the one before it: a list of every line costs far more
     # memory than the body itself.
@@ -985,14 +1062,14 @@ def _segment(
     for line in _iter_lines(raw, body.offset, body.end):
         line_start, content_end, term_end = line
         before, previous = previous, line
-        if not raw.startswith(marker, line_start, content_end):
+        if closed or not raw.startswith(marker, line_start, content_end):
             continue
         content = raw[line_start:content_end]
         rest = content[2 + len(boundary) :]
         if rest == b"" or rest.strip(b" \t") == b"":
-            kind = "open"
+            is_close = False
         elif rest.startswith(b"--") and rest[2:].strip(b" \t") == b"":
-            kind = "close"
+            is_close = True
         else:
             continue
         region_start = line_start
@@ -1000,34 +1077,33 @@ def _segment(
             _prev_start, prev_content_end, prev_term_end = before
             if prev_term_end == line_start and prev_content_end < prev_term_end:
                 region_start = prev_content_end
-        if delimiters and region_start < delimiters[-1].end:
+        if ends and region_start < ends[-1]:
             # Two adjacent delimiters (an empty part): the line ending in front of this one is
             # already inside the previous delimiter's region, so the part between them is empty
             # and nothing is attached twice. Without this the regions overlap and the chunk's
             # length goes negative.
-            region_start = delimiters[-1].end
-        delimiters.append(RawSpan(region_start, term_end - region_start, ""))
-        kinds.append(kind)
-    if not delimiters:
+            region_start = ends[-1]
+        starts.append(region_start)
+        ends.append(term_end)
+        closed = is_close
+    if not starts:
         return None
     gaps: list[str] = []
-    preamble = RawSpan(body.offset, delimiters[0].offset - body.offset, "")
-    closed = "close" in kinds
+    preamble = RawSpan(body.offset, starts[0] - body.offset, "")
+    found = len(starts)
     if closed:
-        close_at = kinds.index("close")
-        delimiters = delimiters[: close_at + 1]
-        kinds = kinds[: close_at + 1]
-        epilogue = RawSpan(delimiters[-1].end, body.end - delimiters[-1].end, "")
+        children = found - 1
+        epilogue = RawSpan(ends[-1], body.end - ends[-1], "")
     else:
-        close_at = len(delimiters)
+        children = found
+        starts.append(body.end)  # where the last part ends
         epilogue = RawSpan(body.end, 0, "")
         gaps.append(GAP_BODY_BOUNDARY_DISAGREEMENT)
-    chunks: list[RawSpan] = []
-    for index in range(close_at):
-        chunk_start = delimiters[index].end
-        chunk_end = delimiters[index + 1].offset if index + 1 < len(delimiters) else body.end
-        chunks.append(RawSpan(chunk_start, chunk_end - chunk_start, ""))
-    return preamble, delimiters[: len(chunks) + 1], chunks, epilogue, closed, gaps
+    # Views, not copies: a part runs from one delimiter's end to the next one's start.
+    begins, stops = memoryview(starts), memoryview(ends)
+    delimiters = _Spans(begins[:found], stops[:found])
+    chunks = _Spans(stops[:children], begins[1 : children + 1])
+    return preamble, delimiters, chunks, epilogue, closed, gaps
 
 
 # ------------------------------------------------------------------ decoding

@@ -337,7 +337,7 @@ print("interpreter", "%d.%d.%d" % sys.version_info[:3])
 
 #: The digest the script prints -- identical on both interpreters and both hash seeds. Recorded
 #: from a CPython 3.14.3 run and required of every other interpreter (Turn 1b.10c).
-EXPECTED_DIGEST = "e3e431c3bcc770a30d22927467a0087cc39cf36e865028a613c523b9bc868311"
+EXPECTED_DIGEST = "e5e479de1889fc39ade49e9148a2480f9ca7fe29d80ba9b19652de6e29622399"
 
 
 def _second_interpreter() -> list[str] | None:

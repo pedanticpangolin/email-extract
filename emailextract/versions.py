@@ -227,7 +227,7 @@ TIMEEVENT_VERSION: Final[str] = "1"
 Moves when that shape changes.
 """
 
-EMAIL_PARSER_VERSION: Final[str] = "2"
+EMAIL_PARSER_VERSION: Final[str] = "3"
 """Version of the email parser behavior.
 
 Moves when the walker's output changes for unchanged input bytes.
@@ -244,6 +244,10 @@ exactly that reason.)
 the walker's regions and the top-level part's header span move for a message with a
 BOM or an mbox line -- the two corpus-3-and-later inputs ``leading_utf8_bom`` and
 ``mbox_from_line_at_zero``. The decode chain is unchanged.
+
+3: when the caps leave more than ``walk.MAX_UNREAD_PARTS`` parts unread, the rest of a
+multipart is one region and one cap entry instead of one per part. A message with that many
+unread parts or fewer is walked exactly as before.
 """
 
 MATCHER_VERSION: Final[str] = "1"
