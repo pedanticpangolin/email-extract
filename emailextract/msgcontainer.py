@@ -147,6 +147,8 @@ PROPERTIES_STREAM = "__properties_version1.0"
 BY_VALUE_STREAM = "__substg1.0_37010102"
 #: D4: the embedded leaf and the reference/OLE leaves carry no readable bytes.
 OCTET_STREAM = "application/octet-stream"
+#: The most attachment storages projected: the number [MS-OXMSG] lets one message carry.
+MAX_ATTACHMENTS = 2048
 
 #: A stream fault's mapped ``Status.TRUNCATED`` reason (contract section 2): a cycle is a
 #: declared-length mismatch, everything else ended the stream early. A decode fault (a body
@@ -357,15 +359,10 @@ def _storage_tree_sha256(cfb_file: "cfb.CfbFile", storage: str) -> "str | None":
     publishes no digest.
     """
     marker = f"{storage}/"
-    under: list[tuple[str, cfb.CfbEntry]] = []
-    for entry in cfb_file.entries:
-        path = entry.path
-        if not path or not path.upper().startswith(marker.upper()):
-            continue
-        relative = path[len(marker):]
-        if not relative:
-            continue
-        under.append((relative, entry))
+    under: list[tuple[str, cfb.CfbEntry]] = [
+        (entry.path[len(marker):], entry)
+        for entry in cfb.subtree_entries(cfb_file.entries, storage)
+    ]
     under.sort(key=lambda pair: pair[0].encode("utf-8"))
     digest = hashlib.sha256()
     for relative, entry in under:
@@ -659,6 +656,16 @@ class MsgContainer:
             gaps.append(ContainerGap(GAP_RTF_TO_TEXT_UNSUPPORTED))
 
         self.attachment_facts, attachment_payloads = self._build_attachment_facts()
+        declared_attachments = sum(
+            1
+            for entry in cfb.child_entries(self._cfb.entries, "")
+            if entry.path.upper().startswith(ATTACH_PREFIX.upper())
+        )
+        if declared_attachments > MAX_ATTACHMENTS:
+            # Attachments past the cap are not read, and the document says so.
+            self._facts["attachments_over_cap"] = str(declared_attachments - MAX_ATTACHMENTS)
+            if self.status_outcome is None:
+                self.status_outcome = StatusOutcome(status=Status.SKIPPED, reason="part_count_cap")
         gaps.extend(self._attachment_gaps())
 
         chunks: list[bytes] = []
@@ -726,8 +733,13 @@ class MsgContainer:
             # The transport text's own trailing blank line is replaced by the projection's
             # synthetic separator, so the header region ends at exactly one blank line and
             # the body leaf begins at its first byte.
-            for chunk, row in self._transport_rows(_strip_one_trailing_blank(transport_text)):
+            header_text = _strip_one_trailing_blank(transport_text)
+            for chunk, row in self._transport_rows(header_text):
                 emit(chunk, row)
+            if header_text and not header_text.endswith(("\n", "\r")):
+                # An unterminated last line: end it, so the separator below is a blank
+                # line and the body is not read as headers.
+                synthetic("separator", 0, _BLANK)
         synthetic("separator", 1, _BLANK)
 
         charset_sources: dict[str, CharsetOrigin] = {}
@@ -1226,6 +1238,7 @@ class MsgContainer:
             self._cfb,
             internet_codepage=self._message.internet_cp,
             message_codepage=self._message.message_cp,
+            max_rows=MAX_ATTACHMENTS,
         )
         self._attachment_rows = rows
         facts: list[AttachmentFact] = []

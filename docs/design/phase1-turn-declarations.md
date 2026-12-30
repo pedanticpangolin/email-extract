@@ -1838,5 +1838,22 @@ test: tests/test_attach_payloads.py::test_control_characters_in_a_msg_mime_tag_o
 test: tests/test_attach_payloads.py::test_a_misspelt_or_empty_identity_encoding_is_returned_unchanged
 test: tests/test_attach_payloads.py::test_other_unknown_encodings_are_still_refused
 test: tests/test_attach_payloads.py::test_x_base64_is_decoded_as_base64
-stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released
+test: tests/test_input_robustness.py::test_a_surrogate_charset_does_not_stop_a_directory_ingest
+test: tests/test_input_robustness.py::test_one_file_that_cannot_be_stored_is_a_row_not_the_end_of_the_run
+test: tests/test_input_robustness.py::test_utf7_surrogate_body_text_is_encodable_and_keeps_the_bytes
+test: tests/test_input_robustness.py::test_ordinary_utf7_still_decodes
+test: tests/test_input_robustness.py::test_overlapping_quote_boundaries_are_capped_and_the_cap_is_recorded
+test: tests/test_input_robustness.py::test_the_boundary_budget_is_one_per_message_not_per_part
+test: tests/test_input_robustness.py::test_a_huge_continuation_index_allocates_nothing_like_it
+test: tests/test_input_robustness.py::test_deep_or_long_html_is_never_cut_from_the_text
+test: tests/test_input_robustness.py::test_the_html_element_cap_keeps_the_text_and_is_recorded
+test: tests/test_input_robustness.py::test_deep_html_quote_container_is_still_a_boundary
+test: tests/test_input_robustness.py::test_line_scanning_is_linear_with_one_kind_of_terminator
+test: tests/test_input_robustness.py::test_streams_sharing_sectors_are_faulted_not_copied
+test: tests/test_input_robustness.py::test_the_root_mini_stream_is_built_once
+test: tests/test_input_robustness.py::test_attachments_past_the_cap_are_recorded
+test: tests/test_input_robustness.py::test_a_codec_that_is_not_a_mail_charset_is_not_run
+test: tests/test_input_robustness.py::test_an_odd_filename_does_not_fail_the_document
+test: tests/test_input_robustness.py::test_unterminated_transport_headers_keep_the_body
+stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released; later, the input-robustness fixes added `tests/test_input_robustness.py` (`docs/input-robustness-fixes.md`)
 ```

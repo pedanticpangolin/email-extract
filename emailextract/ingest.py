@@ -20,7 +20,8 @@ The policies, each with its own named test:
    ``skipped(file_unreadable)``; one over ``Limits.max_input_bytes`` is
    ``skipped(file_over_cap)``; one the entry point refuses is ``skipped(<named
    error>)`` (``parse``'s closed vocabulary: ``not_a_message``,
-   ``cfb_msg_unsupported``, ...). The run **continues** in every case.
+   ``cfb_msg_unsupported``, ...); one whose document cannot be built or serialised is
+   ``skipped(extractor_error)``. The run **continues** in every case.
 4. **Re-ingest is a no-op.** Unchanged bytes give the same document key, so the store
    writes nothing the second time: the row says ``hit``.
 5. **A path is never identity.** The same bytes under two paths are **one document and
@@ -72,6 +73,10 @@ HIT: Final[str] = "hit"
 SKIPPED: Final[str] = "skipped"
 OUTCOMES: Final[tuple[str, ...]] = (WRITTEN, HIT, SKIPPED)
 
+#: The D6 failed reason ``assemble`` records, re-used for a file whose document could not be
+#: built or serialised.
+EXTRACTOR_ERROR: Final[str] = "extractor_error"
+
 #: The closed reason vocabulary a ``skipped`` row carries: the three file-level
 #: outcomes this module owns (``ids``) plus the entry point's own named errors
 #: (``parse.NAMED_ERROR_REASONS``), which is where a refused *content* is named.
@@ -79,6 +84,7 @@ SKIP_REASONS: Final[tuple[str, ...]] = (
     FILE_UNREADABLE,
     FILE_OVER_CAP,
     SYMLINKED_DIRECTORY,
+    EXTRACTOR_ERROR,
     *parse.NAMED_ERROR_REASONS,
 )
 
@@ -236,13 +242,23 @@ def _row_for(root: Path, relative: str, store: Collection[DocumentArtifact], *, 
         raw = path.read_bytes()
     except OSError:
         return ManifestRow(path=relative, container_hash="", outcome=SKIPPED, reason_id=FILE_UNREADABLE)
-    decision = parse.parse(raw, limits=limits)
-    if decision.error is not None:
+    try:
+        decision = parse.parse(raw, limits=limits)
+        if decision.error is not None:
+            return ManifestRow(
+                path=relative,
+                container_hash="",
+                outcome=SKIPPED,
+                reason_id=decision.error.reason_id,
+            )
+        container = _container_for(raw, decision.kind)
+        artifact, created = store_document(container, store, limits=limits)
+    except OSError:
+        raise  # the store itself failing is not a property of this file
+    except Exception:  # noqa: BLE001 - one message must not end the run for the others
         return ManifestRow(
-            path=relative, container_hash="", outcome=SKIPPED, reason_id=decision.error.reason_id
+            path=relative, container_hash="", outcome=SKIPPED, reason_id=EXTRACTOR_ERROR
         )
-    container = _container_for(raw, decision.kind)
-    artifact, created = store_document(container, store, limits=limits)
     return ManifestRow(
         path=relative,
         container_hash=artifact.container_hash,

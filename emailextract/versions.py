@@ -86,7 +86,7 @@ keys on it. It ships so a later turn that *does* stamp a citation with the proje
 constant already owned by the module that defines the projection.
 """
 
-QUOTE_RULES_VERSION: Final[str] = "5"
+QUOTE_RULES_VERSION: Final[str] = "6"
 """Version of the quote stage's rules (``emailextract/quote``, Turn 1.6).
 
 Moves when the rule tables, a span convention, or the level rule changes: the closed
@@ -142,6 +142,10 @@ the decoded text the body stage already produced and adds no decode rule, so a q
 change cannot move a corpus fingerprint keyed by the walker. The html-text projection's own
 constant does not move either: the DOM rules read the tree's node-to-span map and change no
 projection.
+
+**"6" (input robustness)** moves it because one message now records at most
+``text_rules.MAX_BOUNDARIES`` boundaries, covering ``MAX_BOUNDARY_LINES`` lines, per view family;
+what is left out is a ``RunRecord.caps`` row. A message under both caps gets the same rows.
 """
 
 HTMLTEXT_SCHEMA: Final[str] = "1"
@@ -192,7 +196,7 @@ counts, so a collapse or block-newline rule would contradict them. The parser tr
 through this constant yet, so the behavior ledger keys nothing by it.
 """
 
-DECODE_CHAIN_VERSION: Final[str] = "3"
+DECODE_CHAIN_VERSION: Final[str] = "4"
 """Version of the decode chain (declared/used CTE and charset, fallback rules).
 
 Moves when the decode rules or their recorded fields change.
@@ -204,6 +208,10 @@ part (pdf, png, an office zip) was given a ``used_charset``, an encoding source,
 3: a declared ``Content-Transfer-Encoding: x-base64`` (any case, any surrounding blanks) is decoded
 as ``base64``. Before, it was an unknown encoding: the raw text was kept as the decoded body and
 ``fallback_fired`` was set. ``declared_cte`` still records the name as sent; ``used_cte`` is ``base64``.
+
+4: a charset label is decoded only when it names a mail charset (``emailextract/charsets.py``).
+``punycode``, ``raw_unicode_escape``, ``idna`` and the like are treated as unknown names (the
+recorded fallback ladder), and a ``utf-7`` decode that yields a lone surrogate falls back too.
 """
 
 FLAG_SCHEMA_VERSION: Final[str] = "1"
@@ -249,7 +257,7 @@ that moves when the shared matcher moves. Every seam record is stamped with it,
 never with the output record's version.
 """
 
-CFB_VERSION: Final[str] = "1"
+CFB_VERSION: Final[str] = "2"
 """Version of the CFB primitives (``emailextract/cfb.py``, Turn 1b.3).
 
 Moves when ``cfb.py``'s measured output changes for unchanged bytes: the parsed
@@ -259,9 +267,13 @@ bytes, or the eight-class sector classification. It is a behavior-ledger compone
 
 It is **not** a projection stamp: it enters no ``RunRecord``, no
 ``limits_fingerprint`` and no document key, so it cannot move an ``.eml`` artifact.
+
+**"2"** moves it because a stream whose chain runs into a sector an earlier stream owns is now
+a ``cycle`` fault with no bytes, instead of a second copy of them. A well-formed file has no such
+stream, and the committed ``.msg`` corpus reaches none.
 """
 
-MSG_READER_VERSION: Final[str] = "1"
+MSG_READER_VERSION: Final[str] = "2"
 """Version of the MAPI layer (``emailextract/mapi.py``, Turn 1b.4).
 
 Moves when the property-table decode, the ``001E``/``001F``/multi-valued values, the
@@ -271,9 +283,12 @@ behavior-ledger component (Turn 1b.10b), keyed over the committed ``.msg`` corpu
 
 Like the CFB primitives' own constant it is **not** a projection stamp: it enters no
 ``RunRecord`` and no document key.
+
+**"2"** moves it because a property or attachment row read from a cross-linked
+stream is now a stream fault.
 """
 
-MSG_PROJECTION_VERSION: Final[str] = "2"
+MSG_PROJECTION_VERSION: Final[str] = "3"
 """Version of the virtual framing (``emailextract/msgcontainer.py``, Turn 1b.5).
 
 Moves when the projected virtual RFC 822 bytes, the span table, the headers' UTF-8
@@ -289,9 +304,14 @@ mime tag that is ``multipart/*`` or has no media token is written ``application/
 (the leaf stays a leaf), and control characters other than tab are removed from the mime tag
 and the Content-ID. The committed ``.msg`` corpus reaches neither, so its "2" ledger lines equal
 its "1" lines.
+
+**"3"** moves it because transport headers with no final line ending now get one (the body was
+read as headers), a stream that shares sectors with an earlier one is a fault instead of a second
+copy of the bytes, and at most ``msgcontainer.MAX_ATTACHMENTS`` attachments are projected. The
+committed ``.msg`` corpus reaches none of these.
 """
 
-BODY_TEXT_VERSION: Final[str] = "1"
+BODY_TEXT_VERSION: Final[str] = "2"
 """Version of the on-demand body text (``emailextract/bodytext.py``, Turn BODY1).
 
 Moves when ``body_text``'s answer changes for unchanged message bytes: which view D14
@@ -306,9 +326,12 @@ says so.
 It is a behavior-ledger component over the committed ``.eml`` corpus, and it stamps
 nothing: ``body_text`` returns the record and stores it nowhere, so this constant enters
 no manifest, no ``RunRecord`` and no document key.
+
+**"2"** moves it because HTML past 16 levels or 1,000 elements is no longer cut from the text
+(the HTML tree's caps bound its elements only), and because of the decode-chain "4" charset rule.
 """
 
-ATTACHMENT_ACCESSOR_VERSION: Final[str] = "2"
+ATTACHMENT_ACCESSOR_VERSION: Final[str] = "3"
 """Version of the attachment-payload accessor (``emailextract/bodytext.py``, Turn BODY1).
 
 A **separate** constant from the body-text one because the two are separate contracts: one
@@ -338,4 +361,7 @@ reached). Within "2", an empty or misspelt identity ``Content-Transfer-Encoding`
 ``8-bit``, ``7bit;``) is returned, as under "1". No record shape and no walker byte moved, and no new reason id exists. The ledger's
 ``attachment_payloads`` fingerprint is over the ``.eml`` corpus, which none of the three
 reaches, so its "2" lines equal its "1" lines.
+
+**"3"** moves it because a message with an empty or unreadable filename parameter now yields its
+payloads instead of one ``extractor_error``.
 """

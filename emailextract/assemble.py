@@ -43,6 +43,7 @@ from . import versions
 from .attach import attachments as attachment_stage
 from .container import Container, span_lookup as _span_lookup_of, stream_ref_of
 from .headers import header_region
+from .htmltext import html_caps
 from .ids import NOT_BUILT_IN_PHASE1, RawSpan, SPAN_NOT_RESOLVABLE, sha256_hex, walk_key
 from .mediatype import effective_media_type_in
 from .model import (
@@ -343,10 +344,11 @@ def selected_body_text(
         if is_body_view(part, by_path) and _reads_as_text(part)
     ]
     plain_text = display_text(raw, result)
+    html_depth, html_elements = html_caps(limits)
     html_text = {
         part.path: projection.text
         for part, projection in quote_resolve.html_views(
-            raw, result, max_depth=limits.max_depth, max_elements=limits.max_parts
+            raw, result, max_depth=html_depth, max_elements=html_elements
         )
     }
     selected = {
@@ -565,11 +567,12 @@ def _compose(container: Container, *, limits: Limits) -> EmailDocument:
     value_codec = getattr(container, "value_codec", "latin-1")
     cap_observation = getattr(container, "cap_observation", None)
     status_override = getattr(container, "status_outcome", None)
+    html_depth, html_elements = html_caps(limits)
     attach = attachment_stage(
         raw,
         result,
-        max_depth=limits.max_depth,
-        max_elements=limits.max_parts,
+        max_depth=html_depth,
+        max_elements=html_elements,
         limits=limits,
     )
     facts = {item.part.path: item for item in attach.facts}
@@ -587,8 +590,13 @@ def _compose(container: Container, *, limits: Limits) -> EmailDocument:
             )
         ]
     views = quote_resolve.all_views(
-        raw, result, max_depth=limits.max_depth, max_elements=limits.max_parts
+        raw, result, max_depth=html_depth, max_elements=html_elements
     )
+    # The HTML tree's and the quote stage's own caps: what they left out is recorded.
+    caps = caps + [
+        CapRecord(cap_id=cap_id, cap_value_bytes=value, declared_size_bytes=count)
+        for cap_id, value, count in quote_resolve.cap_hits(views)
+    ]
     boundaries: list[QuoteBoundary] = [
         boundary for record in views for boundary in record.boundaries
     ]

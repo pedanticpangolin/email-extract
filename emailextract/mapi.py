@@ -909,23 +909,11 @@ def _int_of(properties: "tuple[Property, ...]", tag: int) -> "int | None":
 def _child_storages(cfb_file: cfb.CfbFile, parent: str, prefix: str) -> list[cfb.CfbEntry]:
     """The immediate children of ``parent`` whose own name starts ``prefix`` (a directory walk)."""
     wanted = prefix.upper()
-    marker = f"{parent}/" if parent else ""
-    found: list[cfb.CfbEntry] = []
-    for entry in cfb_file.entries:
-        path = entry.path
-        if not path:
-            continue
-        if marker:
-            if not path.upper().startswith(marker.upper()):
-                continue
-            rest = path[len(marker):]
-        else:
-            rest = path
-        if "/" in rest:
-            continue
-        if rest.upper().startswith(wanted):
-            found.append(entry)
-    return found
+    return [
+        entry
+        for entry in cfb.child_entries(cfb_file.entries, parent)
+        if entry.path.rsplit("/", 1)[-1].upper().startswith(wanted)
+    ]
 
 
 class EmbeddedTable(NamedTuple):
@@ -1095,6 +1083,7 @@ def read_attachments(
     *,
     internet_codepage: "int | None" = None,
     message_codepage: "int | None" = None,
+    max_rows: "int | None" = None,
 ) -> tuple[AttachmentRow, ...]:
     """Every ``__attach_version1.0_#XXXXXXXX`` row, ordered by the hex index (D7).
 
@@ -1116,6 +1105,8 @@ def read_attachments(
             number = -1
         rows.append((number, path))
     rows.sort(key=lambda pair: (pair[0], pair[1]))
+    if max_rows is not None:
+        del rows[max_rows:]  # the caller records the rows it did not ask for
 
     result: list[AttachmentRow] = []
     for number, path in rows:

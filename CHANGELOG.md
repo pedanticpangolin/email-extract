@@ -6,6 +6,21 @@ All notable changes to `email-extract`. The format follows
 
 ## Unreleased
 
+### Input robustness
+
+See `docs/input-robustness-fixes.md`. Ordinary messages read as before; what changed is listed there.
+Versions moved: `DECODE_CHAIN_VERSION` 4, `QUOTE_RULES_VERSION` 6, `BODY_TEXT_VERSION` 2,
+`ATTACHMENT_ACCESSOR_VERSION` 3, `MSG_PROJECTION_VERSION` 3, `CFB_VERSION` 2, `MSG_READER_VERSION` 2.
+
+* A header or filename that decoded to a lone surrogate no longer ends a directory ingest; a file that
+  cannot be stored is a `skipped(extractor_error)` row.
+* Only mail charsets are decoded; `punycode`, `raw_unicode_escape` and the like fall back.
+* HTML text is no longer cut at 16 levels or 1,000 elements.
+* Quote boundaries, RFC 2231 continuation indexes, line scanning, `.msg` shared sectors and
+  attachment counts are bounded.
+* An empty or unreadable filename no longer fails the document.
+* `.msg` transport headers with no final line ending no longer swallow the body.
+
 ### Changed
 
 * **`iter_attachment_payloads` refuses more of what it cannot return as the file** (`ATTACHMENT_ACCESSOR_VERSION`

@@ -32,6 +32,8 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
+from .walk import decode_mail
+
 __all__ = ["DecodedValue", "charset_known", "decode_encoded_words", "unfold"]
 
 #: RFC 2047 2: an encoded word is at most 75 bytes, ``=?`` and ``?=`` included.
@@ -109,7 +111,7 @@ def _decode_bytes(charset: str, data: bytes) -> tuple[str, bool]:
     reported rather than hidden (D9: declared -> used -> fallback fired).
     """
     try:
-        return data.decode(canonical_charset(charset) or charset, "strict"), False
+        return decode_mail(data, canonical_charset(charset) or charset), False
     except (UnicodeDecodeError, LookupError, ValueError):
         return data.decode("latin-1"), True
 

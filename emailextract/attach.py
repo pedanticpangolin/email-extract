@@ -704,7 +704,11 @@ def _filename(part: PartShape) -> tuple[str | None, str, str | None, str | None]
             raw_value = raw_value.strip()
             if len(raw_value) >= 2 and raw_value.startswith('"') and raw_value.endswith('"'):
                 raw_value = raw_value[1:-1]
-            if parameter.state == "undecodable":
+            if parameter.value == "" and parameter.state == "decoded":
+                continue  # an empty name (``filename=""``) is no name
+            if parameter.state == "undecodable" or parameter.value == "":
+                # A fallback that produced nothing (a missing or repeated continuation
+                # index) is a name that could not be read, and is recorded as such.
                 return raw_value, "unparsable", None, None
             return raw_value, parameter.state, parameter.value, parameter.fallback_reason
     return None, "absent", None, None

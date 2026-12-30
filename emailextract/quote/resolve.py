@@ -63,6 +63,7 @@ __all__ = [
     "all_quote_boundary_rows",
     "all_view_level_rows",
     "all_views",
+    "cap_hits",
     "disagreement",
     "gap_pairs",
     "html_gap_pairs",
@@ -212,7 +213,8 @@ def scan_view(raw: bytes, part: PartShape, part_text: text_stage.PartText) -> Vi
 
 def scan_views(raw: bytes, result: WalkResult) -> tuple[ViewScan, ...]:
     """Every plain view of the message, scanned once."""
-    return tuple(scan_view(raw, part, record) for part, record in plain_views(raw, result))
+    with text_rules.shared_budget():
+        return tuple(scan_view(raw, part, record) for part, record in plain_views(raw, result))
 
 
 def quote_records(raw: bytes, result: WalkResult) -> tuple[tuple[str, str, QuoteBoundary], ...]:
@@ -265,6 +267,31 @@ class ViewRecord:
     level: ViewLevel | None
     disagreement: bool
     gaps: tuple[str, ...] = ()
+    #: ``(cap id, count)`` of the boundaries not recorded, and the HTML tree's cap if hit.
+    dropped: tuple[tuple[str, int], ...] = ()
+    cut: "htmltext.htmltree.Truncation | None" = None
+
+
+def cap_hits(records: Sequence[ViewRecord]) -> list[tuple[str, int, "int | None"]]:
+    """``(cap id, cap value, count not recorded)`` for every cap these views hit.
+
+    The HTML tree's caps come first (no count: the elements past one are not counted), then
+    the two boundary caps.
+    """
+    hits: list[tuple[str, int, "int | None"]] = []
+    dropped: dict[str, int] = {}
+    for record in records:
+        cut = record.cut
+        if cut is not None and (cut.reason_id, cut.limit, None) not in hits:
+            hits.append((cut.reason_id, cut.limit, None))
+        for reason, count in record.dropped:
+            dropped[reason] = dropped.get(reason, 0) + count
+    limits = {
+        "part_count_cap": text_rules.MAX_BOUNDARIES,
+        "total_size_cap": text_rules.MAX_BOUNDARY_LINES,
+    }
+    hits.extend((reason, limits[reason], count) for reason, count in dropped.items())
+    return hits
 
 
 def html_views(
@@ -329,12 +356,13 @@ def scan_html_views(
     raw: bytes, result: WalkResult, *, max_depth: int, max_elements: int
 ) -> tuple[HtmlViewScan, ...]:
     """Every HTML view of the message, scanned once, in part order."""
-    return tuple(
-        scan_html_view(part, projection)
-        for part, projection in html_views(
-            raw, result, max_depth=max_depth, max_elements=max_elements
+    with text_rules.shared_budget():
+        return tuple(
+            scan_html_view(part, projection)
+            for part, projection in html_views(
+                raw, result, max_depth=max_depth, max_elements=max_elements
+            )
         )
-    )
 
 
 def all_views(
@@ -353,6 +381,7 @@ def all_views(
             boundaries=view.boundaries,
             level=view.level,
             disagreement=view.disagreement,
+            dropped=view.scan.dropped,
         )
     for view in scan_html_views(raw, result, max_depth=max_depth, max_elements=max_elements):
         records[view.part.path] = ViewRecord(
@@ -362,6 +391,8 @@ def all_views(
             level=view.level,
             disagreement=view.disagreement,
             gaps=view.scan.gaps,
+            dropped=view.scan.dropped,
+            cut=view.projection.tree.truncation,
         )
     return tuple(records[part.path] for part in result.parts if part.path in records)
 

@@ -28,8 +28,8 @@ The rules this module owns, each with its own named test
    a second call re-reads the message.
 3. **The bounds are the library's own.** Both functions build ``parse.Limits.untrusted()``
    -- the approved caps -- so ``max_input_bytes`` bounds the input, ``max_size`` /
-   ``max_total_size`` bound what the walker ever decodes, and ``max_depth`` / ``max_parts``
-   bound the HTML projection. This module adds its own output bounds on top (below) and
+   ``max_total_size`` bound what the walker ever decodes, and ``htmltext.html_caps`` (derived
+   from ``max_depth`` / ``max_parts``) bounds the HTML element tree, never its text. This module adds its own output bounds on top (below) and
    enforces none of the walker's again.
 4. **A refusal is a value, never an exception and never a silent drop.** Every occurrence of
    an attachment yields exactly one result -- a payload or a refusal naming the closed
@@ -67,6 +67,7 @@ from . import parse
 from . import walk as walk_module
 from .assemble import selected_body_text
 from .container import EmlContainer, span_lookup
+from .htmltext import html_caps
 from .mediatype import effective_media_type_in
 from .msgcontainer import AttachmentFact
 from .model import BodyView, DecorativeHintState, HitLocation, Span, TriState
@@ -477,11 +478,12 @@ def iter_attachment_payloads(
     raw, container = opened
     try:
         result = walk_module.walk(container, limits=limits)
+        html_depth, html_elements = html_caps(limits)
         stage = attach_stage.attachments(
             raw,
             result,
-            max_depth=limits.max_depth,
-            max_elements=limits.max_parts,
+            max_depth=html_depth,
+            max_elements=html_elements,
             limits=limits,
         )
     except Exception:  # noqa: BLE001 - a stage must never raise on input *content*
