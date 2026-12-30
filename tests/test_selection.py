@@ -795,15 +795,24 @@ def test_the_corpus_projection_hash_is_interpreter_stable() -> None:
         return
     prefix, source, version = second
     core = Path(docextract_core.__file__).resolve().parent.parent
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), str(core)])}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([str(ROOT), str(core)]),
+        "PYTHONIOENCODING": "utf-8",
+    }
     completed = subprocess.run(
         [*prefix, str(ROOT / "tests" / "support" / "html_projection_hash.py")],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.returncode == 0, (
+        f"CPython {version} ({source}: {prefix}) exited {completed.returncode}\n"
+        f"{completed.stdout}{completed.stderr}"
+    )
     theirs = next(
         line.split(":", 1)[1].strip()
         for line in completed.stdout.splitlines()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -87,7 +88,12 @@ def test_the_experiment_runs_over_every_html_fixture() -> None:
         cwd=str(ROOT),
         capture_output=True,
         text=True,
-        check=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
+    assert completed.returncode == 0, (
+        f"CPython {version} ({source}: {prefix}) exited {completed.returncode}\n{completed.stderr}"
     )
     other = json.loads(completed.stdout)
 
