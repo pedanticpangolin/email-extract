@@ -1874,3 +1874,28 @@ test: tests/test_input_robustness.py::test_choosing_a_msg_boundary_is_linear_in_
 test: tests/test_input_robustness.py::test_the_msg_boundary_is_the_one_the_old_search_chose
 stop: the three "do first" refusals of `docs/design/attachment-bytes.md` (4.3, the refuse form of 4.1, 4.4) with `ATTACHMENT_ACCESSOR_VERSION` "2" and its ledger lines, plus the review fixes (a charset fallback is not a refusal, a missing attach method is refused; a `.msg` by-value attachment is always one leaf, control characters are kept out of its synthetic headers, identity CTE spellings are returned) with `MSG_PROJECTION_VERSION` "2"; no new reason id, no record shape, no label or sidecar edited; nothing is committed or released; later, the input-robustness fixes added `tests/test_input_robustness.py` (`docs/input-robustness-fixes.md`)
 ```
+
+```declaration turn=BODY-views
+module: emailextract/htmlspaced.py
+module: emailextract/bodytext.py
+module: emailextract/assemble.py
+module: emailextract/versions.py
+module: emailextract/__init__.py
+module: tools/behavior_ledger.py
+module: tests/ledger/behavior_ledger.json
+module: tests/test_body_views.py
+module: tests/test_phase1_scope.py
+module: tests/test_versions.py
+module: tests/test_turn_declarations.py
+module: docs/design/phase1-turn-declarations.md
+test: tests/test_body_views.py::test_a_boundary_element_separates_words
+test: tests/test_body_views.py::test_an_inline_element_never_splits_a_word
+test: tests/test_body_views.py::test_without_the_breaks_it_is_the_frozen_projection
+test: tests/test_body_views.py::test_every_view_is_returned_and_body_text_is_unchanged
+test: tests/test_body_views.py::test_the_line_table_indexes_the_view_it_came_with
+test: tests/test_body_views.py::test_second_body_parts_and_calendar_parts_are_views_too
+test: tests/test_body_views.py::test_max_chars_cuts_each_view_and_says_so
+test: tests/test_body_views.py::test_no_body_view_and_a_refusal
+test: tests/test_body_views.py::test_a_part_the_walker_skipped_is_named_and_an_empty_one_is_not
+stop: after the every-view accessor, its ledger component and its tests; nothing is released
+```

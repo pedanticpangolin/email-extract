@@ -6,6 +6,14 @@ All notable changes to `email-extract`. The format follows
 
 ## Unreleased
 
+### Every body view, for search
+
+* New `body_views()` (`BodyViews`, `BodyViewText`, `BODY_VIEWS_VERSION` 1): every body view of a
+  message with its line table, the one `body_text` returns marked `selected`, and the parts the
+  walker skipped in `unread_parts`. A `text/html` view's text keeps element boundaries, so words in
+  neighbouring blocks stay apart. `body_text`, the digest and the frozen HTML projection are
+  unchanged; no other version moved.
+
 ### Input robustness
 
 See `docs/input-robustness-fixes.md`. Ordinary messages read as before; what changed is listed there.
