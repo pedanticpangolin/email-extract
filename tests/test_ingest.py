@@ -504,7 +504,7 @@ print("interpreter", "%d.%d.%d" % sys.version_info[:3])
 #: hash seeds. Moved in Turn 1b.1: the identity projection now carries the schema
 #: bump's new keys (``"stream_ref": null``, ``"embedded": null``) and the ``"6"``
 #: ``output_schema_version``, so the serialized documents' digest moves with them.
-EXPECTED_DIGEST = "8fec0ad1e051e8a30b31b23c5d12d6b16de541283bddef8d780dbe466fd3b35d"
+EXPECTED_DIGEST = "f00e8f795f578085ae1df89ac1badc4cf484c5e8b72bd96ccb81a10d37268bfb"
 
 
 def _second_interpreter() -> list[str] | None:
