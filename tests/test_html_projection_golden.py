@@ -158,7 +158,7 @@ def test_a_second_interpreter_is_an_additional_comparison() -> None:
         return
     prefix, source, version = second
     environment = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if k != "PYTHONHOME"},
         "PYTHONPATH": os.pathsep.join([str(ROOT), _CORE_PATH]),
         "PYTHONIOENCODING": "utf-8",
     }

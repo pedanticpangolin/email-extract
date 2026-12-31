@@ -796,7 +796,7 @@ def test_the_corpus_projection_hash_is_interpreter_stable() -> None:
     prefix, source, version = second
     core = Path(docextract_core.__file__).resolve().parent.parent
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if k != "PYTHONHOME"},
         "PYTHONPATH": os.pathsep.join([str(ROOT), str(core)]),
         "PYTHONIOENCODING": "utf-8",
     }

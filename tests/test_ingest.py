@@ -521,7 +521,7 @@ _CORE_PATH = str(Path(docextract_core.__file__).resolve().parent.parent)
 
 
 def _run_digest_script(prefix: list[str], seed: str) -> dict[str, str]:
-    env = {**os.environ, "PYTHONHASHSEED": seed, "PYTHONIOENCODING": "utf-8"}
+    env = {**{k: v for k, v in os.environ.items() if k != "PYTHONHOME"}, "PYTHONHASHSEED": seed, "PYTHONIOENCODING": "utf-8"}
     completed = subprocess.run(
         [*prefix, "-c", DIGEST_SCRIPT, str(ROOT), _CORE_PATH],
         cwd=str(ROOT),

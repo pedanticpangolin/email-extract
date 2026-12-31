@@ -90,7 +90,7 @@ def test_the_experiment_runs_over_every_html_fixture() -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env={**{k: v for k, v in os.environ.items() if k != "PYTHONHOME"}, "PYTHONIOENCODING": "utf-8"},
     )
     assert completed.returncode == 0, (
         f"CPython {version} ({source}: {prefix}) exited {completed.returncode}\n{completed.stderr}"
