@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "email-extract"
-version = "0.2.0"
+version = "0.3.0"
 description = ".eml extraction: headers, body views, quote boundaries, attachment manifest; deterministic, no LLM"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -44,6 +44,7 @@ dependencies = ["docextract-core>=0.1.0,<0.2"]
 Homepage = "https://github.com/pedanticpangolin/email-extract"
 Source = "https://github.com/pedanticpangolin/email-extract"
 Issues = "https://github.com/pedanticpangolin/email-extract/issues"
+Changelog = "https://github.com/pedanticpangolin/email-extract/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
 # Sibling parsers, routed to as optional extras; never imported by the library itself (the

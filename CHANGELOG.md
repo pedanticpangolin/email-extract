@@ -6,13 +6,52 @@ All notable changes to `email-extract`. The format follows
 
 ## Unreleased
 
+## 0.3.0 (2026-12-31)
+
+Body text and attachment bytes on demand, bounds against hostile input, and stricter refusals.
+`OUTPUT_SCHEMA_VERSION` stays `6`: no record shape moved. Stored documents are read again under new
+store keys, because version stamps in the key moved.
+
+### Versions
+
+| constant | 0.2.0 | 0.3.0 |
+|---|---|---|
+| `EMAIL_PARSER_VERSION` | `2` | `3` |
+| `DECODE_CHAIN_VERSION` | `2` | `4` |
+| `QUOTE_RULES_VERSION` | `5` | `6` |
+| `CFB_VERSION` | `1` | `2` |
+| `MSG_READER_VERSION` | `1` | `2` |
+| `MSG_PROJECTION_VERSION` | `1` | `3` |
+| `BODY_TEXT_VERSION` | -- | `2` |
+| `BODY_VIEWS_VERSION` | -- | `2` |
+| `ATTACHMENT_ACCESSOR_VERSION` | -- | `3` |
+
+### Body text and attachment bytes, on demand
+
+Nothing here is stored or cached, and no record carries the text or the bytes.
+
+* New `body_text()` (`BodyText`, `BodyRefusal`): the body view the content digest is taken over, with
+  a line table that cites each line, truncated at a stated bound.
+* New `iter_attachment_payloads()` (`AttachmentPayload`, `AttachmentRefusal`): the decoded bytes of
+  each non-decorative attachment, under per-attachment, total and count ceilings. What cannot be
+  returned as the file is refused with a closed reason, never returned as other bytes:
+  * a `.msg` attachment not stored by value (by reference, embedded message, OLE) or with no attach
+    method: `msg.attachment_method_unsupported`;
+  * damaged base64 or an unknown `Content-Transfer-Encoding`: `decode_failed`;
+  * a `.msg` attachment stream that could not be read: `extractor_error`.
+
+  Not detected, and still returned as a payload: a `.msg` stream shorter than its stated length, an
+  `.eml` part with no empty line after its headers, and the cut-off last part of a truncated
+  multipart. Quoted-printable damage is not detected either.
+
 ### Every body view, for search
 
-* New `body_views()` (`BodyViews`, `BodyViewText`, `BODY_VIEWS_VERSION` 1): every body view of a
+* New `body_views()` (`BodyViews`, `BodyViewText`): every body view of a
   message with its line table, the one `body_text` returns marked `selected`, and the parts the
   walker skipped in `unread_parts`. A `text/html` view's text keeps element boundaries, so words in
-  neighbouring blocks stay apart. `body_text`, the digest and the frozen HTML projection are
-  unchanged; this change moved no other version.
+  neighbouring blocks stay apart; a tag a browser ignores (a stray end tag, a table part outside a
+  table, a `body` or `html` tag) does not split a word (`BODY_VIEWS_VERSION` 2). The digest and the
+  frozen HTML projection are unchanged by it.
 
 ### Memory bound for messages made of boundary lines
 
@@ -29,8 +68,6 @@ unread (`walk.MAX_UNREAD_PARTS`).
 ### Input robustness
 
 See `docs/input-robustness-fixes.md`. Ordinary messages read as before; what changed is listed there.
-Versions moved: `DECODE_CHAIN_VERSION` 4, `QUOTE_RULES_VERSION` 6, `BODY_TEXT_VERSION` 2,
-`ATTACHMENT_ACCESSOR_VERSION` 3, `MSG_PROJECTION_VERSION` 3, `CFB_VERSION` 2, `MSG_READER_VERSION` 2.
 
 * A header or filename that decoded to a lone surrogate no longer ends a directory ingest; a file that
   cannot be stored is a `skipped(extractor_error)` row.
@@ -48,52 +85,23 @@ Versions moved: `DECODE_CHAIN_VERSION` 4, `QUOTE_RULES_VERSION` 6, `BODY_TEXT_VE
 * New `safe_filename()` for the untrusted attachment filename. Error text no longer repeats paths or
   long sender values. No version stamp moved for this group.
 
-### Changed
-
-* **`iter_attachment_payloads` refuses more of what it cannot return as the file** (`ATTACHMENT_ACCESSOR_VERSION`
-  `1` -> `2`; the accessor's answer changes for unchanged message bytes). No new reason id and no record
-  shape moved:
-  * a `.msg` attachment that is not stored by value (by reference 2/3/4, an embedded message 5, OLE 6) is
-    refused `msg.attachment_method_unsupported` (detail `"<index>:<method>"`) instead of returned as a
-    zero-byte payload;
-  * a payload whose transfer decode fell back to the raw text (damaged base64, an unknown
-    `Content-Transfer-Encoding`) is refused `decode_failed` instead of returned;
-  * a `.msg` attachment whose stream could not be read is refused `extractor_error`, the fault in `detail`,
-    instead of returned as a zero-byte payload;
-  * a `.msg` attachment with no attach-method property (`0x3705`) is refused
-    `msg.attachment_method_unsupported`, detail `"<index>:none"`, instead of returned as a zero-byte payload.
-
-  Only the **transfer** decode makes a payload "not the file": a text attachment whose charset did not decode
-  (declared `utf-8` over cp1252 bytes, an unknown charset name, bytes cp1252 leaves undefined) is returned
-  with its exact bytes, as before. Not changed, on purpose: base64 with missing padding is still refused
-  `decode_failed` and quoted-printable damage is still not detected. An empty `Content-Transfer-Encoding`, `7-bit`, `8-bit` and
-  their `;`-suffixed forms are returned as identity; the manifest's decode chain still records the fallback.
-
-  Not detected, and still returned as a payload: a `.msg` stream shorter than its stated length, an `.eml`
-  part with no empty line after its headers, and the cut-off last part of a truncated multipart.
-
-  The accessor changes leave the manifest unchanged. The behavior ledger gains `attachment_payloads` `2|corpus:N` lines equal to the
-  `1|corpus:N` ones (that component fingerprints the `.eml` corpus, which none of these reach).
-
-### Added
-
-* **`attachment_payloads_msg`**, a behavior-ledger component keyed by `ATTACHMENT_ACCESSOR_VERSION` that
-  fingerprints `iter_attachment_payloads` over the committed `.msg` corpus, so the `.msg` refusals are pinned
-  and not only tested. `attachment_payloads` stays over the `.eml` corpus, so none of its recorded lines moves.
-  Its history starts at "2": the version-1 answer for a `.msg` was the defect.
-
 ### Fixed
 
-* **A by-value `.msg` attachment is always one attachment** (`MSG_PROJECTION_VERSION` `1` -> `2`). A
-  `multipart/*` mime tag (for example a clear-signed `smime.p7m`) used to drop it from the manifest and the
-  payloads, or replace it with its inner parts; a tag with no media type could drop it too. Such tags are now
-  projected as `application/octet-stream`, so these messages' manifests change.
-* **Control characters in a `.msg` attachment's mime tag or Content-ID** are removed before they are written
-  into the projected headers, so a CR or LF can no longer add headers or move into the payload.
-* **`x-base64` is decoded as base64** (`DECODE_CHAIN_VERSION` `2` -> `3`; owner-approved 2026-12-24). It was
-  an unknown transfer encoding: the raw text was kept and `fallback_fired` set. `declared_cte` still records
-  the name as sent. Every document store key moves with the version; `tests/golden/eml_golden.json` is
-  re-recorded and the `walk` and `decode_chain` ledger components gain their "3" lines.
+* **A by-value `.msg` attachment is always one attachment.** A `multipart/*` mime tag (for example a
+  clear-signed `smime.p7m`) used to drop it from the manifest, or replace it with its inner parts; a
+  tag with no media type could drop it too. Such tags are now projected as
+  `application/octet-stream`, so these messages' manifests change.
+* **Control characters in a `.msg` attachment's mime tag or Content-ID** are removed before they are
+  written into the projected headers, so a CR or LF can no longer add headers or move into the payload.
+* **`x-base64` is decoded as base64.** It was an unknown transfer encoding: the raw text was kept and
+  `fallback_fired` set. `declared_cte` still records the name as sent.
+
+### Project
+
+* The repository moved to <https://github.com/pedanticpangolin/email-extract>; the package's project
+  links point there, and a `Changelog` link is added.
+* Tests that run a second interpreter no longer fail on Windows under `uv` (they no longer hand it
+  `PYTHONHOME`). Not part of the distribution.
 
 ## 0.2.0 (2026-10-16)
 

@@ -7,7 +7,12 @@ self-contained JSON record per message (plus a content-addressed store and an in
 No LLM, no clock, no network: the same bytes always produce the same record, on any machine, in any
 hash-seeded process, on either pinned interpreter.
 
-Status: **0.1.0 (unreleased)** -- Phase 1, the `.eml` parser and its oracle.
+Status: **0.3.0**, alpha -- the `.eml` parser and its oracle, the `.msg` reader, and on-demand body text
+and attachment bytes.
+
+[Source](https://github.com/pedanticpangolin/email-extract) |
+[Issues](https://github.com/pedanticpangolin/email-extract/issues) |
+[Changelog](https://github.com/pedanticpangolin/email-extract/blob/master/CHANGELOG.md)
 
 ## What it is, and what it is not
 
@@ -16,7 +21,7 @@ Status: **0.1.0 (unreleased)** -- Phase 1, the `.eml` parser and its oracle.
 (`value` / `absent` / `unknown`) for every field that can honestly be undecided, and a closed reason
 id wherever it is `unknown`. It is importable with **no sibling repository** installed.
 
-**It is not**, in 0.1:
+**It is not**, in 0.3:
 
 * **not an LLM and not a service** -- no model, no network call, nothing fetched. A remote reference
   (`<img src="https://...">`) is recorded, never dereferenced;
