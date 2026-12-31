@@ -521,16 +521,20 @@ _CORE_PATH = str(Path(docextract_core.__file__).resolve().parent.parent)
 
 
 def _run_digest_script(prefix: list[str], seed: str) -> dict[str, str]:
-    env = {**os.environ, "PYTHONHASHSEED": seed}
+    env = {**{k: v for k, v in os.environ.items() if k != "PYTHONHOME"}, "PYTHONHASHSEED": seed, "PYTHONIOENCODING": "utf-8"}
     completed = subprocess.run(
         [*prefix, "-c", DIGEST_SCRIPT, str(ROOT), _CORE_PATH],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
         timeout=300,
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.returncode == 0, (
+        f"{prefix} exited {completed.returncode}\n{completed.stdout}{completed.stderr}"
+    )
     return dict(
         line.split(" ", 1) for line in completed.stdout.splitlines() if " " in line
     )
