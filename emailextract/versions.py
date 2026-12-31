@@ -335,7 +335,7 @@ no manifest, no ``RunRecord`` and no document key.
 (the HTML tree's caps bound its elements only), and because of the decode-chain "4" charset rule.
 """
 
-BODY_VIEWS_VERSION: Final[str] = "1"
+BODY_VIEWS_VERSION: Final[str] = "2"
 """Version of the every-view body accessor (``emailextract/bodytext.py``, ``body_views``).
 
 A separate constant from the body-text one: ``body_text`` returns D14's one view as the digest
@@ -345,6 +345,9 @@ message bytes: which parts are views, which one is marked selected, a view's dec
 breaking-element set, the line table or the truncation rule.
 
 It is a behavior-ledger component over the committed ``.eml`` corpus and stamps nothing stored.
+
+**"2"**: a tag a browser ignores (an end tag that closes nothing, a table part outside a table, a
+``body`` or ``html`` tag) no longer breaks the line, so it cannot split a word.
 """
 
 ATTACHMENT_ACCESSOR_VERSION: Final[str] = "3"

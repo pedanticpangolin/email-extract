@@ -141,3 +141,44 @@ def test_parts_past_the_part_limit_are_named(monkeypatch) -> None:
     answer = body_views(raw)
     assert "three" not in "".join(view.text for view in answer.views)
     assert answer.unread_parts != ()
+
+
+# ------------------------------------------- an end tag that closes nothing (merges review, finding 2)
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<p>hel</div>lo</p>",
+        "<p>hel</td>lo</p>",
+        "<p>hel<tbody></tbody>lo</p>",
+        "<p>hel<tr><td>lo</p>",
+        "<p>hel</li>lo</p>",
+        "<p>hel</table>lo</p>",
+        "<p>hel</hr>lo</p>",
+        "<table><tr><td>hel</th>lo</td></tr></table>",
+        "<table><tr><td>hel</caption>lo</td></tr></table>",
+        "<p>hel</body>lo</p>",
+        "<p>hel</html>lo</p>",
+        "<p>hel<body>lo</p>",
+        # A browser does not let an end tag reach out of the table cell it stands in.
+        "<div><table><tr><td>hel</div>lo</td></tr></table></div>",
+    ],
+)
+def test_a_tag_a_browser_ignores_never_splits_a_word(html: str) -> None:
+    assert "hello" in _words(html)
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "Kestrel</p>Marmalade",  # a browser makes an empty paragraph of a stray </p>
+        "Kestrel</br>Marmalade",  # and a line break of </br>
+        "<h1>Kestrel</h2>Marmalade",  # any heading end closes any heading
+        "<div><table><tr><td>Kestrel</div></td><td>Marmalade</td></tr></table></div>",
+        "<table><tr><td>Kestrel</td></tr></table>Marmalade",
+        "<table><tr><td>Kestrel</tbody>Marmalade</td></tr></table>",
+    ],
+)
+def test_a_boundary_a_browser_shows_still_separates_words(html: str) -> None:
+    assert _words(html) == ["Kestrel", "Marmalade"]
