@@ -157,16 +157,24 @@ def test_a_second_interpreter_is_an_additional_comparison() -> None:
         # The one-interpreter machine: the committed golden is the whole check, and it passed above.
         return
     prefix, source, version = second
-    environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), _CORE_PATH])}
+    environment = {
+        **{k: v for k, v in os.environ.items() if k != "PYTHONHOME"},
+        "PYTHONPATH": os.pathsep.join([str(ROOT), _CORE_PATH]),
+        "PYTHONIOENCODING": "utf-8",
+    }
     completed = subprocess.run(
         [*prefix, str(ROOT / "tests" / "support" / "html_projection_hash.py"), "--json"],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
         env=environment,
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.returncode == 0, (
+        f"CPython {version} ({source}: {prefix}) exited {completed.returncode}\n"
+        f"{completed.stdout}{completed.stderr}"
+    )
     theirs = json.loads(completed.stdout)
     assert theirs["interpreter"].startswith("CPython ")
     theirs_rows = [[row[0], row[1], row[2]] for row in theirs["rows"]]
