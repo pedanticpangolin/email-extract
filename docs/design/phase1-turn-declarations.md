@@ -1903,5 +1903,7 @@ test: tests/test_body_views.py::test_max_chars_cuts_each_view_and_says_so
 test: tests/test_body_views.py::test_no_body_view_and_a_refusal
 test: tests/test_body_views.py::test_a_part_the_walker_skipped_is_named_and_an_empty_one_is_not
 test: tests/test_body_views.py::test_parts_past_the_part_limit_are_named
-stop: after the every-view accessor, its ledger component and its tests; nothing is released
+test: tests/test_body_views.py::test_a_tag_a_browser_ignores_never_splits_a_word
+test: tests/test_body_views.py::test_a_boundary_a_browser_shows_still_separates_words
+stop: after the every-view accessor, its ledger component and its tests; nothing is released; later, the merges-review fix for ignored tags moved `BODY_VIEWS_VERSION` to "2" with its ledger lines
 ```
